@@ -175,11 +175,11 @@
           "id": "7713329752937057539",
           "message_id": "1576342094778212646",
           "posted_at": "2026-11-28T21:00:32+00:00",
-          "refreshes": 0,
+          "refreshes": 1,
           "stats": {
-            "comments": 0,
-            "likes": 1,
-            "views": 1
+            "comments": 7,
+            "likes": 26,
+            "views": 105
           }
         }
       ],
