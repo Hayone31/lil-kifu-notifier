@@ -258,22 +258,22 @@
           "id": "7712934685151694102",
           "message_id": "1575957131604136117",
           "posted_at": "2026-11-27T19:30:21+00:00",
-          "refreshes": 3,
+          "refreshes": 4,
           "stats": {
-            "comments": 9,
-            "likes": 22,
-            "views": 201
+            "comments": 17,
+            "likes": 31,
+            "views": 231
           }
         },
         {
           "id": "7713289343024073986",
           "message_id": "1576304462388264993",
           "posted_at": "2026-11-28T18:30:31+00:00",
-          "refreshes": 0,
+          "refreshes": 1,
           "stats": {
-            "comments": 1,
-            "likes": 2,
-            "views": 5
+            "comments": 3,
+            "likes": 7,
+            "views": 15
           }
         }
       ],
