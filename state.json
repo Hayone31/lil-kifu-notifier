@@ -275,11 +275,11 @@
           "id": "7713580391453560103",
           "message_id": "1576587519582011574",
           "posted_at": "2026-11-29T13:15:33+00:00",
-          "refreshes": 0,
+          "refreshes": 1,
           "stats": {
-            "comments": 0,
-            "likes": 0,
-            "views": 1
+            "comments": 2,
+            "likes": 5,
+            "views": 20
           }
         }
       ],
