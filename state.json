@@ -1,19 +1,6 @@
 {
   "keepalive": "2026-11-20T14:11:05+00:00",
-  "streams": {
-    "38398313": {
-      "game": "Where Winds Meet",
-      "login": "drantain",
-      "message_id": "1576891941096792176",
-      "misses": 1,
-      "missing_since": "2026-11-30T14:25:35+00:00",
-      "name": "Drantain",
-      "profile": "https://static-cdn.jtvnw.net/jtv_user_pictures/8add2a0d-d84b-429c-bbbc-d69e72d05d18-profile_image-300x300.png",
-      "started_at": "2026-11-30T09:21:18Z",
-      "stream_id": "319553052773",
-      "title": "em who dis red strat em"
-    }
-  },
+  "streams": {},
   "tiktok": {
     "arvyss00": {
       "seen": [
@@ -199,11 +186,11 @@
           "id": "7713875158586477857",
           "message_id": "1576878222321123389",
           "posted_at": "2026-11-30T08:30:33+00:00",
-          "refreshes": 2,
+          "refreshes": 3,
           "stats": {
-            "comments": 4,
-            "likes": 21,
-            "views": 130
+            "comments": 5,
+            "likes": 26,
+            "views": 207
           }
         }
       ],
