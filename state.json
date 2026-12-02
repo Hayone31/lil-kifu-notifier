@@ -216,11 +216,11 @@
           "id": "7714620888972266785",
           "message_id": "1577603146237222965",
           "posted_at": "2026-12-02T08:31:07+00:00",
-          "refreshes": 0,
+          "refreshes": 1,
           "stats": {
-            "comments": 0,
-            "likes": 1,
-            "views": 1
+            "comments": 4,
+            "likes": 12,
+            "views": 48
           }
         }
       ],
