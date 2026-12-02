@@ -8,11 +8,11 @@
           "id": "7714697663433690407",
           "message_id": "1577678569918693548",
           "posted_at": "2026-12-02T13:31:05+00:00",
-          "refreshes": 0,
+          "refreshes": 1,
           "stats": {
-            "comments": 0,
-            "likes": 1,
-            "views": 2
+            "comments": 4,
+            "likes": 13,
+            "views": 93
           }
         }
       ],
@@ -220,11 +220,11 @@
           "id": "7714620888972266785",
           "message_id": "1577603146237222965",
           "posted_at": "2026-12-02T08:31:07+00:00",
-          "refreshes": 2,
+          "refreshes": 3,
           "stats": {
             "comments": 6,
-            "likes": 21,
-            "views": 81
+            "likes": 25,
+            "views": 142
           }
         }
       ],
