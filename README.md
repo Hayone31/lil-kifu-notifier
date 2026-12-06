@@ -8,7 +8,7 @@ checking and posts through Discord webhooks:
 
 | Lil Kifu, while live | Lil Kifu, after the stream | Lil Nao |
 |---|---|---|
-| **CarolinaWWM** is live on Twitch!<br>stream title, game, profile picture, live preview, `Watch Stream` button | **CarolinaWWM** was live. The stream has ended.<br>"Stream ended" with the time it ended | **BeagleMommy uploaded a new TikTok!**<br>the video's caption and cover, `View on TikTok` button linking to the video |
+| **CarolinaWWM** is live on Twitch!<br>stream title, game, profile picture, live preview, `Watch Stream` button | **CarolinaWWM** was live. The stream has ended.<br>"Stream ended" with the time it ended | **BeagleMommy uploaded a new TikTok!**<br>the video's caption and cover, view count and upload time, `View on TikTok` button linking to the video |
 
 ## Admin commands in Discord
 
@@ -22,7 +22,7 @@ the admin who runs a command sees the answer.
 | `/twitch list` | The Twitch list, showing who is live right now. |
 | `/tiktok add <account>` | Lil Nao announces this TikTok account. The name is checked on TikTok first. |
 | `/tiktok remove <account>` | Stop announcing it. |
-| `/tiktok list` | The TikTok list with each account's video count. |
+| `/tiktok list` | The TikTok list. |
 
 The commands are answered by a small Cloudflare Worker in [`panel/`](panel). It commits each
 change to `config.toml`, and that commit starts a check right away. Nothing runs on anyone's PC.
@@ -78,19 +78,17 @@ Twitch's Watch Stream button.
   - A stream counts as ended after it has been missing on two checks in a row. A crash and a quick
     reconnect keep the same message.
   - The end time shown comes from the stream's VOD when the streamer keeps VODs.
-- **TikTok:** TikTok hides its video lists from data-centre IPs like GitHub's. Lil Nao therefore reads
-  each account's recent videos from [urlebird.com](https://urlebird.com), a public TikTok viewer,
-  about every 15 minutes.
-  - Each video on that page names its author, so videos of other accounts that show up there are
-    never announced. The cover comes from the same page and the full caption from the video's own
-    page. If that second page can't be read, the post goes out with the short caption instead.
-  - It posts at most 3 videos per check.
-  - Under the cover, a post shows the video's likes and comments (from urlebird's page). A brand-new
-    video has hardly any yet, so the post is updated 1, 3, 6 and 24 hours after it went up. The
-    message is only edited when the numbers changed.
-  - urlebird is an unofficial site. If it stops answering, Lil Nao falls back to the video count on
-    the account's public TikTok profile and posts "uploaded a new TikTok" with the profile picture
-    and a profile link.
+- **TikTok:** about every 15 minutes Lil Nao reads each account's recent videos from TikTok's
+  creator-profile embed, the card websites show when they embed a creator (up to three pinned posts
+  and about the ten newest).
+  - A post shows the caption, the cover, the view count and the upload time, with a link to the
+    video. The view count is updated 1, 3, 6 and 24 hours after posting. TikTok's embeds don't
+    include likes and comments.
+  - Only the account's own public videos count, and a video more than two days old is never
+    announced as new (pinned posts are usually old ones). It posts at most 3 videos per check.
+  - The embed's data isn't a documented API. If it can't be read, Lil Nao counts videos instead (see
+    below). After three hours of only that, one check fails on purpose, so GitHub emails the
+    repository owner.
 - **TikTok, connected accounts (optional, not set up):** this needs a TikTok for Developers app,
   `WITH_TIKTOK_CONNECT=1` when running `register.mjs`, and `api = "<worker URL>"` under `[tiktok]`.
   After an admin runs `/tiktok connect <account>`, the account's owner opens the link once, logs in
@@ -103,17 +101,16 @@ Twitch's Watch Stream button.
     The app uses Login Kit with the scopes `user.info.basic`, `user.info.profile` and `video.list`,
     and the redirect URI `<worker>/tiktok/callback`. Its terms and privacy pages are served at
     `<worker>/terms` and `<worker>/privacy`.
-- **TikTok, other accounts:** TikTok hides video lists from data-centre IPs like GitHub's. A public
-  profile still shows how many videos the account has, so Lil Nao reads that number about every
-  15 minutes and posts when it goes up. Connected accounts also fall back to this when the API isn't
-  answering. This has three consequences:
-  - The message can't include the video's caption or cover. The button opens the profile, where the
-    newest video is at the top.
+- **TikTok, counting videos:** when an account's embed can't be read (or a connected account's API
+  isn't answering), Lil Nao reads the video count on the account's public profile and posts when it
+  goes up.
+  - Such a message has no caption or cover. Its button opens the profile, where the newest video
+    comes right after any pinned ones.
   - If a video is deleted and a new one is posted between two checks, the count stays the same and
     that post is missed.
-  - TikTok can change its pages at any time. If it does, TikTok checks log warnings until the code is
-    adjusted. Twitch keeps working either way.
-- `state.json` remembers open live messages and the last known TikTok counts. The workflow commits
+  - TikTok can change its pages at any time. Until the code is adjusted, TikTok checks log warnings.
+    Twitch keeps working either way.
+- `state.json` remembers open live messages and which TikTok videos were already seen. The workflow commits
   it when something changes, so the commit history doubles as a log. Don't edit it by hand.
 - **Errors:**
   - When Twitch, TikTok or Discord is down, the run logs a warning and the next run tries again.

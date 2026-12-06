@@ -1,5 +1,7 @@
+import http.client
 import json
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -18,7 +20,7 @@ CAROL = {"id": "1", "login": "carolinawwm", "display_name": "CarolinaWWM",
 
 @pytest.fixture(autouse=True)
 def no_pause(monkeypatch):
-    monkeypatch.setattr(notify, "URLEBIRD_PAUSE", 0)
+    monkeypatch.setattr(notify, "TIKTOK_PAUSE", 0)
 
 
 def stream(stream_id="s1", title="Ranked grind", game="VALORANT", started_at="2026-10-01T11:55:00Z"):
@@ -336,8 +338,8 @@ def test_config_without_sections_still_works(tmp_path):
 TIKTOK_CONFIG = notify.TikTokConfig(accounts=("BeagleMommy",), name="Lil Nao")
 
 
-def no_urlebird(handle):
-    raise notify.TikTokError("urlebird is off in this test")
+def no_list(handle):
+    raise notify.TikTokError("the video list is off in this test")
 
 ON_TIME = datetime(2026, 10, 1, 12, 2, tzinfo=timezone.utc)     # minute 2: a TikTok check is due
 OFF_TIME = datetime(2026, 10, 1, 12, 7, tzinfo=timezone.utc)    # minute 7: not due
@@ -359,7 +361,7 @@ class FakeTikTok:
 
 def test_tiktok_lifecycle():
     state, hook, tiktok = {"streams": {}}, FakeWebhook(), FakeTikTok()
-    run = lambda at, **kw: notify.check_tiktok(TIKTOK_CONFIG, state, hook, at, list_videos=no_urlebird, fetch=tiktok, **kw)
+    run = lambda at, **kw: notify.check_tiktok(TIKTOK_CONFIG, state, hook, at, list_videos=no_list, fetch=tiktok, **kw)
 
     assert run(OFF_TIME) == []  # a new account is looked at right away, but only remembered
     assert state["tiktok"] == {"beaglemommy": {"video_count": 104}} and hook.sent == []
@@ -386,12 +388,12 @@ def test_tiktok_lifecycle():
 def test_tiktok_failures_are_retried():
     state, hook, tiktok = {"streams": {}, "tiktok": {"beaglemommy": {"video_count": 104}}}, FakeWebhook(), FakeTikTok(105)
     tiktok.fail = notify.TikTokError("blocked")
-    assert notify.check_tiktok(TIKTOK_CONFIG, state, hook, ON_TIME, list_videos=no_urlebird, fetch=tiktok) == []
+    assert notify.check_tiktok(TIKTOK_CONFIG, state, hook, ON_TIME, list_videos=no_list, fetch=tiktok) == []
     hook.fail_send = HttpError(503, "down", "x")
     tiktok.fail = None
-    assert notify.check_tiktok(TIKTOK_CONFIG, state, hook, ON_TIME, list_videos=no_urlebird, fetch=tiktok) == []
+    assert notify.check_tiktok(TIKTOK_CONFIG, state, hook, ON_TIME, list_videos=no_list, fetch=tiktok) == []
     assert state["tiktok"]["beaglemommy"]["video_count"] == 104  # not counted as announced
-    assert notify.check_tiktok(TIKTOK_CONFIG, state, hook, ON_TIME, list_videos=no_urlebird, fetch=tiktok) == ["BeagleMommy uploaded a new TikTok"]
+    assert notify.check_tiktok(TIKTOK_CONFIG, state, hook, ON_TIME, list_videos=no_list, fetch=tiktok) == ["BeagleMommy uploaded a new TikTok"]
 
 
 def test_tiktok_role_ping_and_removed_accounts():
@@ -399,7 +401,7 @@ def test_tiktok_role_ping_and_removed_accounts():
     assert payload["content"] == "<@&555>" and payload["allowed_mentions"] == {"parse": [], "roles": ["555"]}
     assert "thumbnail" not in payload["embeds"][0] and "username" not in payload
     state = {"streams": {}, "tiktok": {"gone": {"video_count": 1}}}
-    notify.check_tiktok(notify.TikTokConfig(), state, FakeWebhook(), ON_TIME, list_videos=no_urlebird, fetch=FakeTikTok())
+    notify.check_tiktok(notify.TikTokConfig(), state, FakeWebhook(), ON_TIME, list_videos=no_list, fetch=FakeTikTok())
     assert state["tiktok"] == {}
 
 
@@ -407,8 +409,14 @@ CONNECTED = notify.TikTokConfig(accounts=("BeagleMommy",), name="Lil Nao", api="
 
 
 def video(number, caption="One More Level! #fy #soulslike", created=None):
+    """Uploaded an hour before ON_TIME by default, so it is new enough to be announced."""
     return {"id": f"76{number:017d}", "caption": caption, "cover": f"https://cdn/cover{number}.jpg",
-            "url": f"https://www.tiktok.com/@beaglemommy/video/76{number:017d}", "created": created or 1790000000 + number}
+            "url": f"https://www.tiktok.com/@beaglemommy/video/76{number:017d}",
+            "created": created or int(ON_TIME.timestamp()) - 3600 + number}
+
+
+def uploaded(number):
+    return notify.iso(datetime.fromtimestamp(video(number)["created"], timezone.utc))
 
 
 class FakeVideos:
@@ -425,14 +433,15 @@ class FakeVideos:
 
 def test_tiktok_official_api_posts_caption_cover_and_link():
     state, hook, api = {"streams": {}}, FakeWebhook(), FakeVideos()
-    run = lambda: notify.check_tiktok(CONNECTED, state, hook, ON_TIME, list_videos=no_urlebird, fetch=FakeTikTok(), fetch_videos=api)
+    run = lambda: notify.check_tiktok(CONNECTED, state, hook, ON_TIME, list_videos=no_list, fetch=FakeTikTok(), fetch_videos=api)
 
     assert run() == [] and hook.sent == []  # first look only remembers what's there
     api.videos.append(video(2, caption="Boss_fight *clip*"))
     assert run() == ["BeagleMommy uploaded a new TikTok"]
     assert hook.sent == [{
         "embeds": [{"title": "BeagleMommy uploaded a new TikTok!", "color": 0xDB4263,
-                    "description": r"Boss\_fight \*clip\*", "image": {"url": "https://cdn/cover2.jpg"}}],
+                    "description": r"Boss\_fight \*clip\*", "image": {"url": "https://cdn/cover2.jpg"},
+                    "timestamp": uploaded(2)}],
         "components": [{"type": 1, "components": [{"type": 2, "style": 5, "label": "View on TikTok",
                                                    "url": "https://www.tiktok.com/@beaglemommy/video/7600000000000000002"}]}],
         "allowed_mentions": {"parse": []},
@@ -448,7 +457,7 @@ def test_tiktok_official_api_posts_caption_cover_and_link():
 
 def test_tiktok_official_api_failed_post_is_retried():
     state, hook, api = {"streams": {}}, FakeWebhook(), FakeVideos()
-    run = lambda: notify.check_tiktok(CONNECTED, state, hook, ON_TIME, list_videos=no_urlebird, fetch=FakeTikTok(), fetch_videos=api)
+    run = lambda: notify.check_tiktok(CONNECTED, state, hook, ON_TIME, list_videos=no_list, fetch=FakeTikTok(), fetch_videos=api)
     run()
     api.videos.append(video(2))
     hook.fail_send = HttpError(503, "down", "x")
@@ -458,7 +467,7 @@ def test_tiktok_official_api_failed_post_is_retried():
 
 def test_tiktok_falls_back_to_counting_when_not_connected_or_api_is_down(capsys):
     state, hook, api, counts = {"streams": {}}, FakeWebhook(), FakeVideos(), FakeTikTok(104)
-    run = lambda: notify.check_tiktok(CONNECTED, state, hook, ON_TIME, list_videos=no_urlebird, fetch=counts, fetch_videos=api)
+    run = lambda: notify.check_tiktok(CONNECTED, state, hook, ON_TIME, list_videos=no_list, fetch=counts, fetch_videos=api)
     api.fail = HttpError(502, '{"error": "approval expired"}', "x")
     assert run() == [] and state["tiktok"]["beaglemommy"] == {"video_count": 104}
     assert "the official API isn't answering" in capsys.readouterr().out
@@ -468,126 +477,89 @@ def test_tiktok_falls_back_to_counting_when_not_connected_or_api_is_down(capsys)
                                           "thumbnail": {"url": "https://cdn/avatar.jpg"}}
     not_connected = lambda api_url, handle: None
     counts.count = 106
-    notify.check_tiktok(CONNECTED, state, hook, ON_TIME, list_videos=no_urlebird, fetch=counts, fetch_videos=not_connected)
+    notify.check_tiktok(CONNECTED, state, hook, ON_TIME, list_videos=no_list, fetch=counts, fetch_videos=not_connected)
     assert hook.sent[-1]["embeds"][0]["title"] == "BeagleMommy uploaded a new TikTok!" and len(hook.sent) == 2
 
 
 def test_switching_between_api_and_counting_never_reannounces():
     state, hook = {"streams": {}, "tiktok": {"beaglemommy": {"video_count": 104}}}, FakeWebhook()
     api, counts = FakeVideos([video(1), video(2)]), FakeTikTok(110)
-    notify.check_tiktok(CONNECTED, state, hook, ON_TIME, list_videos=no_urlebird, fetch=counts, fetch_videos=api)
+    notify.check_tiktok(CONNECTED, state, hook, ON_TIME, list_videos=no_list, fetch=counts, fetch_videos=api)
     assert state["tiktok"]["beaglemommy"] == {"seen": ["7600000000000000002", "7600000000000000001"]}
     api.fail = HttpError(502, "{}", "x")
-    notify.check_tiktok(CONNECTED, state, hook, ON_TIME, list_videos=no_urlebird, fetch=counts, fetch_videos=api)
+    notify.check_tiktok(CONNECTED, state, hook, ON_TIME, list_videos=no_list, fetch=counts, fetch_videos=api)
     # the history is kept for when the list comes back; counting starts from a fresh baseline
     assert state["tiktok"]["beaglemommy"] == {"seen": ["7600000000000000002", "7600000000000000001"],
-                                              "video_count": 110} and hook.sent == []
+                                              "video_count": 110, "counting_since": notify.iso(ON_TIME)}
+    assert hook.sent == []
 
 
-def urlebird_card(video_id, author="renaissance.guild", caption="More than a guild...", cover=None, slug="",
-                  views="561", likes="28", comments="7"):
-    """A video card the way urlebird.com really writes it, with its commented-out avatar block."""
-    link = f"https://urlebird.com/video/{slug}{video_id}/"
-    return f"""<div class="thumb wc">
-        <!--<div class="author text-right"> <a href="https://urlebird.com/user/{author}/"><img src="https://cdn/avatar.webp?x-expires=1" alt="{author}"></a> </div>-->
-        <div class="img"><img src="{cover or f'https://i.axod.net/{video_id}.webp'}" class="img-fluid" alt="@Someone"></div>
-        <div class="stats">
-            <div class="flex items-center mb-1"><span><i class="fas fa-clock" aria-hidden="true"></i> 14 hours ago</span></div>
-            <div class="flex items-center mb-1"><span><i class="fas fa-play" aria-hidden="true"></i> {views}</span></div>
-            <div class="flex items-center mb-1"><span><i class="fas fa-heart" aria-hidden="true"></i> {likes}</span></div>
-            <div class="flex items-center mb-1"><span><i class="fas fa-comment" aria-hidden="true"></i> {comments}</span></div>
-        </div>
-        <div class="info3">
-            <div class="author-name"><a href="https://urlebird.com/user/{author}/">@{author}</a></div>
-            <a href="{link}"><span>{caption}</span></a>
-        </div>
-        <a href="{link}"><div class="overlay-s"></div></a>
-        <div class="overlay-shadow"></div>
-    </div><div class="d-block"><iframe src="//ad.a-ads.com/2374085?size=300x250"></iframe></div>"""
+def embed_page(handle="renaissance.guild", items=(), owner=None, **extra):
+    """TikTok's creator-profile embed as it really comes: the data sits in a script tag."""
+    data = {"source": {"data": {f"/embed/@{handle}": {
+        "isError": False, "pageName": "creator", "userInfo": {"uniqueId": owner or handle}, "videoList": list(items), **extra}},
+        "strategy": {}}}
+    return ('<html><body><div id="root"></div><script id="__FRONTITY_CONNECT_STATE__" type="application/json">'
+            f'{json.dumps(data)}</script></body></html>')
 
 
-def urlebird_page(*cards, handle="renaissance.guild"):
-    return f"<html><head><title>Guild (@{handle}) - Urlebird</title></head><body>{''.join(cards)}</body></html>"
+def embed_item(video_id, desc="More than a guild #wwm", author="renaissance.guild", views=561, photo=False, **extra):
+    return {"id": video_id, "desc": desc, "coverUrl": f"https://p16-sign.tiktokcdn.com/{video_id}.image?x-expires=1",
+            "originCoverUrl": f"https://p19-sign.tiktokcdn.com/{video_id}-first-frame.jpeg", "playCount": views,
+            "privateItem": False, "authorUniqueId": author,
+            "playAddr": "" if photo else f"https://v16m.tiktokcdn.com/{video_id}.mp4", **extra}
 
 
-def urlebird_video_page(caption="More than a guild #wwm #fy", author="renaissance.guild"):
-    return (f'<head><meta property="og:title" content="{caption}" />'
-            f'<meta property="og:description" content="561 views | {caption}  | Guild (@{author})" />'
-            '<meta property="og:image" content="https://i.axod.net/often-a-404.webp" /></head>')
-
-
-def test_urlebird_page_parsing(monkeypatch):
-    page = urlebird_page(
-        urlebird_card("7600000000000000001", caption="#Lebensfreude #Genie&amp;szlig...", likes="1.98K", comments="1,204",
-                      views="2.3M"),
-        urlebird_card("7686796925315697952", slug="more-than-a-guild-", cover="https://i.axod.net/a.webp?x=1&amp;y=2"),
-        urlebird_card("7699999999999999999", author="someone.else"),  # another account's video: never ours
-        # TikTok's own file links aren't videos, although their numbers look like ids
-        '<video src="https://v19e.tiktokcdn.com/abc/video/tos/useast2a/x/?a=1340&l=20261101133306561441"></video>')
-    monkeypatch.setattr(notify, "http", lambda *args, **kwargs: page)
-    videos = notify.urlebird_videos("renaissance.guild")
-    assert [v["id"] for v in videos] == ["7686796925315697952", "7600000000000000001"]  # newest first
-    assert datetime.fromtimestamp(videos[0]["created"], timezone.utc).date().isoformat() == "2026-09-18"
-    assert videos[0] == {"id": "7686796925315697952", "created": videos[0]["created"],
-                         "page": "more-than-a-guild-7686796925315697952", "cover": "https://i.axod.net/a.webp?x=1&y=2",
-                         "caption": "More than a guild...", "stats": {"views": 561, "likes": 28, "comments": 7}}
-    assert videos[1]["caption"] == "#Lebensfreude #Genieß..."  # urlebird escapes some captions twice
-    assert videos[1]["stats"] == {"views": 2_300_000, "likes": 1980, "comments": 1204}
-    assert videos[1]["cover"] == "https://i.axod.net/7600000000000000001.webp"  # the cover, not the avatar before it
-
-    page = urlebird_page()  # an account without videos is fine
-    assert notify.urlebird_videos("renaissance.guild") == []
-    page = "<html><title>Just a moment...</title></html>"  # e.g. a bot check instead of the profile
-    with pytest.raises(notify.TikTokError, match="unexpected page"):
-        notify.urlebird_videos("renaissance.guild")
-    # A new layout must be loud: reading it as "no videos" would silently stop every post.
-    page = urlebird_page('<li class="card"><a href="https://urlebird.com/video/7686796925315697952/">clip</a></li>')
-    with pytest.raises(notify.TikTokError, match="none can be read"):
-        notify.urlebird_videos("renaissance.guild")
-
-
-def test_tiktok_video_details_adds_the_link_and_the_full_caption(monkeypatch):
+def test_tiktok_embed_parsing(monkeypatch):
+    page = embed_page(items=[
+        embed_item("7600000000000000001", desc="pinned, from long ago"),  # pinned posts come first
+        embed_item("7710671384497769761", desc="  a photo post ", photo=True, views=0),
+        embed_item("7711111111111111111", privateItem=True),               # never announced
+        embed_item("7712222222222222222", author="someone.else"),          # never ours
+        embed_item("7702123634201988384", coverUrl=""),                    # then the first frame will have to do
+        {"id": "not-a-number"}, "junk"])
     urls = []
-
-    def fake_http(method, url, **kwargs):
-        urls.append(url)
-        return page
-    monkeypatch.setattr(notify, "http", fake_http)
-    listed = {"id": "7686796925315697952", "created": 1, "page": "more-than-a-guild-7686796925315697952",
-              "caption": "More than a...", "cover": "https://i.axod.net/a.webp", "stats": {"likes": 1}}
-    link = "https://www.tiktok.com/@renaissance.guild/video/7686796925315697952"
-
-    page = urlebird_video_page("More than a guild #Genie&amp;szlig;")
-    assert notify.tiktok_video_details("renaissance.guild", listed) == {**listed, "caption": "More than a guild #Genieß", "url": link}
-    assert urls == ["https://urlebird.com/video/more-than-a-guild-7686796925315697952/"]
-    assert notify.tiktok_video_details("Renaissance.Guild", listed) is not None  # capitals in the handle don't matter
-    page = urlebird_video_page(author="someone.else")  # the page clearly names another account
-    assert notify.tiktok_video_details("renaissance.guild", listed) is None
-
-    # Links hold the caption in any script, which Python's HTTP client refuses unless it is encoded.
-    urls.clear()
-    page = urlebird_video_page()
-    notify.tiktok_video_details("renaissance.guild", {**listed, "page": "한글-clip-7686796925315697952"})
-    notify.tiktok_video_details("renaissance.guild", {**listed, "page": "%ED%95%9C-clip-7686796925315697952"})
-    assert urls == ["https://urlebird.com/video/%ED%95%9C%EA%B8%80-clip-7686796925315697952/",
-                    "https://urlebird.com/video/%ED%95%9C-clip-7686796925315697952/"]
+    monkeypatch.setattr(notify, "http", lambda method, url, **kwargs: urls.append(url) or page)
+    videos = notify.tiktok_embed_videos("renaissance.guild")
+    assert urls == ["https://www.tiktok.com/embed/@renaissance.guild"]
+    assert [v["id"] for v in videos] == ["7710671384497769761", "7702123634201988384", "7600000000000000001"]  # newest first
+    assert videos[0] == {"id": "7710671384497769761", "created": 7710671384497769761 >> 32, "caption": "a photo post",
+                         "url": "https://www.tiktok.com/@renaissance.guild/photo/7710671384497769761",
+                         "cover": "https://p16-sign.tiktokcdn.com/7710671384497769761.image?x-expires=1",
+                         "stats": {"views": 0}}
+    assert videos[1]["url"] == "https://www.tiktok.com/@renaissance.guild/video/7702123634201988384"
+    assert videos[1]["cover"] == "https://p19-sign.tiktokcdn.com/7702123634201988384-first-frame.jpeg"
+    assert datetime.fromtimestamp(videos[1]["created"], timezone.utc).date().isoformat() == "2026-10-29"
+    page = embed_page()  # an account without videos
+    assert notify.tiktok_embed_videos("renaissance.guild") == []
 
 
-def test_a_page_that_says_less_never_costs_a_post(monkeypatch, capsys):
-    """Regression: TikTok's oEmbed lost its author field and every new video was silently taken for someone else's."""
-    listed = {"id": "7686796925315697952", "created": 1, "caption": "More than a...", "cover": "https://i.axod.net/a.webp"}
-    expected = {**listed, "url": "https://www.tiktok.com/@renaissance.guild/video/7686796925315697952"}
-    monkeypatch.setattr(notify, "http", lambda *args, **kwargs: "<html>a page without any of those tags</html>")
-    assert notify.tiktok_video_details("renaissance.guild", listed) == expected
-    assert capsys.readouterr().out == ""
+def test_a_video_listed_twice_is_posted_once(monkeypatch):
+    """A post that is pinned and also among the newest could come twice; urlebird's parser merged them too."""
+    newest = str(int(ON_TIME.timestamp()) - 600 << 32 | 1)
+    page = embed_page(items=[embed_item(newest, desc="pinned"), embed_item("7600000000000000001"),
+                             embed_item(newest, desc="pinned")])
+    monkeypatch.setattr(notify, "http", lambda *args, **kwargs: page)
+    assert [v["id"] for v in notify.tiktok_embed_videos("renaissance.guild")] == [newest, "7600000000000000001"]
+    state, hook = {"streams": {}, "tiktok": {"renaissance.guild": {"seen": ["7600000000000000001"]}}}, FakeWebhook()
+    config = notify.TikTokConfig(accounts=("renaissance.guild",))
+    assert notify.check_tiktok(config, state, hook, ON_TIME, fetch=FakeTikTok()) == ["renaissance.guild uploaded a new TikTok"]
+    assert len(hook.sent) == 1 and state["tiktok"]["renaissance.guild"]["seen"] == [newest, "7600000000000000001"]
 
-    def down(*args, **kwargs):
-        raise error
-    monkeypatch.setattr(notify, "http", down)
-    for error in (HttpError(404, "gone", "x"), HttpError(429, "Just a moment...", "x"), TimeoutError("timed out"),
-                  UnicodeEncodeError("ascii", "한", 0, 1, "ordinal not in range")):
-        assert notify.tiktok_video_details("renaissance.guild", listed) == expected
-        assert "using the short caption" in capsys.readouterr().out
+
+@pytest.mark.parametrize("page, message", [
+    ("<html><title>Security Check</title></html>", "no video data"),  # e.g. a bot check instead of the card
+    ('<script id="__FRONTITY_CONNECT_STATE__">not json</script>', "changed or reports an error"),
+    ('<script id="__FRONTITY_CONNECT_STATE__">[1, 2]</script>', "changed or reports an error"),
+    (embed_page(handle="someone.else"), "changed or reports an error"),  # the data is for another page
+    (embed_page(owner="someone.else"), "another account"),
+    (embed_page(isError=True), "reports an error"),
+    (embed_page(videoList=None), "no video list"),
+])
+def test_a_tiktok_embed_that_cant_be_read_is_an_error_never_no_videos(monkeypatch, page, message):
+    monkeypatch.setattr(notify, "http", lambda *args, **kwargs: page)
+    with pytest.raises(notify.TikTokError, match=message):
+        notify.tiktok_embed_videos("renaissance.guild")
 
 
 class FakeListing:
@@ -598,7 +570,7 @@ class FakeListing:
     def __call__(self, handle):
         if self.fail:
             raise self.fail
-        return [{"id": video(n)["id"], "created": video(n)["created"]} for n in sorted(self.numbers, reverse=True)]
+        return [video(n) for n in sorted(self.numbers, reverse=True)]
 
 
 def test_new_videos_post_caption_cover_and_link(capsys):
@@ -621,7 +593,8 @@ def test_new_videos_post_caption_cover_and_link(capsys):
     assert run() == ["BeagleMommy uploaded a new TikTok"]
     [post] = hook.sent
     assert post["embeds"][0] == {"title": "BeagleMommy uploaded a new TikTok!", "color": 0xDB4263,
-                                 "description": "clip 2", "image": {"url": "https://cdn/cover2.jpg"}}
+                                 "description": "clip 2", "image": {"url": "https://cdn/cover2.jpg"},
+                                 "timestamp": uploaded(2)}
     assert post["components"][0]["components"][0]["url"] == f"https://www.tiktok.com/@beaglemommy/video/{video(2)['id']}"
     assert video(3)["id"] in state["tiktok"]["beaglemommy"]["seen"]  # skipped, not retried
     assert f"skipping video {video(3)['id']}, it belongs to another account" in capsys.readouterr().out  # never silently
@@ -651,12 +624,265 @@ def test_one_accounts_crash_doesnt_stop_the_others():
     assert state["tiktok"]["broken"]["seen"] == []  # tried again next time
 
 
-def test_urlebird_down_falls_back_to_counting(capsys):
+def test_an_unreadable_list_falls_back_to_counting(capsys):
     state, hook, listing, counts = {"streams": {}}, FakeWebhook(), FakeListing(1), FakeTikTok(104)
-    listing.fail = HttpError(403, "Just a moment...", "x")
+    listing.fail = HttpError(403, "Security Check", "x")
     assert notify.check_tiktok(TIKTOK_CONFIG, state, hook, ON_TIME, fetch=counts, list_videos=listing) == []
     assert state["tiktok"]["beaglemommy"] == {"video_count": 104}
-    assert "urlebird isn't answering" in capsys.readouterr().out
+    assert "the video list can't be read" in capsys.readouterr().out
+
+
+def test_an_empty_list_is_only_trusted_for_an_account_known_to_have_no_videos(capsys):
+    hook, counts, empty = FakeWebhook(), FakeTikTok(10), lambda handle: []
+    state = {"streams": {}, "tiktok": {"beaglemommy": {"seen": [video(1)["id"]]}}}  # it had videos: hidden from us?
+    notify.check_tiktok(TIKTOK_CONFIG, state, hook, ON_TIME, fetch=counts, list_videos=empty)
+    assert state["tiktok"]["beaglemommy"] == {"seen": [video(1)["id"]], "video_count": 10,
+                                              "counting_since": notify.iso(ON_TIME)}
+    assert "it lists no videos" in capsys.readouterr().out
+    state = {"streams": {}}  # a new account is counted until its list shows something
+    notify.check_tiktok(TIKTOK_CONFIG, state, hook, ON_TIME, fetch=counts, list_videos=empty)
+    assert state["tiktok"]["beaglemommy"] == {"video_count": 10}
+    state = {"streams": {}, "tiktok": {"beaglemommy": {"seen": []}}}  # known to have none
+    notify.check_tiktok(TIKTOK_CONFIG, state, hook, ON_TIME, fetch=counts, list_videos=empty)
+    assert state["tiktok"]["beaglemommy"] == {"seen": []} and hook.sent == []
+
+
+def test_an_older_copy_of_the_list_changes_nothing():
+    """Every change to state.json is a public commit: the same ids in another order aren't a change."""
+    state = {"streams": {}, "tiktok": {"beaglemommy": {"seen": [video(n)["id"] for n in (3, 2, 1)]}}}
+    listing = FakeListing(1, 2, 3)
+    run = lambda: notify.check_tiktok(TIKTOK_CONFIG, state, FakeWebhook(), ON_TIME, fetch=FakeTikTok(), list_videos=listing)
+    before = json.dumps(state, sort_keys=True)
+    for numbers in ([1, 2], [1, 2, 3]):  # a cached copy from before video 3, then the fresh one
+        listing.numbers = numbers
+        assert run() == [] and json.dumps(state, sort_keys=True) == before  # each change would be a commit
+    listing.numbers = [1, 2, 3, 4]  # something really new is still remembered, newest first
+    run()
+    assert state["tiktok"]["beaglemommy"]["seen"] == [video(n)["id"] for n in (4, 3, 2, 1)]
+
+
+def test_old_videos_are_never_new_even_when_pinned_again(capsys):
+    state, hook = {"streams": {}, "tiktok": {"beaglemommy": {"seen": [video(1)["id"]]}}}, FakeWebhook()
+    pinned = video(3, created=int((ON_TIME - timedelta(days=400)).timestamp()))
+    listing = lambda handle: [video(2), video(1), pinned]
+    run = lambda: notify.check_tiktok(TIKTOK_CONFIG, state, hook, ON_TIME, fetch=FakeTikTok(), list_videos=listing)
+    assert run() == ["BeagleMommy uploaded a new TikTok"]
+    assert [p["components"][0]["components"][0]["url"] for p in hook.sent] == [video(2)["url"]]
+    assert f"not announcing video {video(3)['id']}, it is more than 2 days old" in capsys.readouterr().out
+    assert run() == [] and capsys.readouterr().out == ""  # remembered: warned about once
+
+
+def test_an_upload_from_just_before_counting_began_is_not_lost():
+    """Regression: an upload between the last list read and the first count was skipped when the list came back."""
+    state, hook = {"streams": {}, "tiktok": {"beaglemommy": {"seen": [video(1)["id"]]}}}, FakeWebhook()
+    listing, counts = FakeListing(1, 2), FakeTikTok(10)
+    run = lambda at: notify.check_tiktok(TIKTOK_CONFIG, state, hook, at, force=True, fetch=counts, list_videos=listing)
+    at = lambda unix: datetime.fromtimestamp(unix, timezone.utc)
+    listing.fail = HttpError(503, "down", "x")
+    run(at(video(2)["created"] + 1))  # video 2 is already in this first count, so no short notice will cover it
+    listing.numbers.append(30)  # uploaded half a minute later
+    counts.count = 11
+    run(at(video(30)["created"] + 1))  # video 30 gets the short notice
+    assert len(hook.sent) == 1 and "description" not in hook.sent[0]["embeds"][0]
+    listing.fail = None
+    run(at(video(30)["created"] + 60))  # the list is back: video 2 gets its post, video 30 isn't repeated
+    assert [p["components"][0]["components"][0]["url"] for p in hook.sent[1:]] == [video(2)["url"]]
+    assert set(state["tiktok"]["beaglemommy"]) == {"seen"}
+
+
+def test_a_slow_tiktok_never_runs_past_the_job_time_limit(monkeypatch, capsys):
+    clock = [0, 10, 100, 200]
+    monkeypatch.setattr(notify.time, "monotonic", lambda: clock.pop(0) if len(clock) > 1 else clock[0])
+    looked = []
+    listing = lambda handle: looked.append(handle) or [video(1)]
+    config = notify.TikTokConfig(accounts=("One", "Two", "Three"))
+    notify.check_tiktok(config, {"streams": {}}, FakeWebhook(), ON_TIME, fetch=FakeTikTok(), list_videos=listing)
+    assert looked == ["one", "two"]
+    assert "the next check starts with the accounts not looked at: @three" in capsys.readouterr().out
+
+
+def test_a_new_account_without_videos_gets_its_first_upload_announced():
+    """Regression: its empty list wasn't trusted, so the first upload was taken for the first look."""
+    state, hook, counts, listing = {"streams": {}}, FakeWebhook(), FakeTikTok(0), FakeListing()
+    run = lambda: notify.check_tiktok(TIKTOK_CONFIG, state, hook, ON_TIME, force=True, fetch=counts, list_videos=listing)
+    run()  # its list is empty, the profile says 0 videos: nothing hidden, nothing to announce
+    run()
+    assert state["tiktok"]["beaglemommy"] == {"seen": []} and hook.sent == []
+    assert "tiktok_trouble" not in state  # nothing failed this time: no outage is being timed
+    listing.numbers.append(1)
+    assert run() == ["BeagleMommy uploaded a new TikTok"]
+    assert hook.sent[0]["components"][0]["components"][0]["url"] == video(1)["url"]
+
+
+def test_a_slow_tiktok_starts_the_next_check_where_it_stopped(monkeypatch, capsys):
+    config = notify.TikTokConfig(accounts=("One", "Two", "Three", "Four"))
+    state = {"streams": {}, "tiktok": {handle: {"seen": [video(1)["id"]]} for handle in ("one", "two", "three", "four")}}
+    looked = []
+    listing = lambda handle: looked.append(handle) or [video(1)]
+    clock = [0, 10, 200]  # the budget runs out at the second account
+    monkeypatch.setattr(notify.time, "monotonic", lambda: clock.pop(0) if len(clock) > 1 else clock[0])
+    notify.check_tiktok(config, state, FakeWebhook(), ON_TIME, fetch=FakeTikTok(), list_videos=listing)
+    assert looked == ["one"] and state["tiktok_resume"] == "two"
+    assert "the next check starts with the accounts not looked at: @two, @three, @four" in capsys.readouterr().out
+    notify.check_tiktok(config, state, FakeWebhook(), OFF_TIME, fetch=FakeTikTok(), list_videos=listing)  # not due
+    assert state["tiktok_resume"] == "two"  # kept for the next real check
+    clock[:] = [0]
+    notify.check_tiktok(config, state, FakeWebhook(), ON_TIME, fetch=FakeTikTok(), list_videos=listing)
+    assert looked == ["one", "two", "three", "four", "one"] and "tiktok_resume" not in state
+
+
+def test_a_dropped_connection_is_an_outage_not_a_crash(monkeypatch):
+    for error in (http.client.RemoteDisconnected("closed"), ConnectionResetError(10054, "reset"),
+                  http.client.IncompleteRead(b"<html>half a page")):
+        def urlopen(request, timeout):
+            raise error
+        monkeypatch.setattr(notify.urllib.request, "urlopen", urlopen)
+        with pytest.raises(notify.urllib.error.URLError, match=type(error).__name__):
+            notify.http("GET", "https://www.tiktok.com/embed/@beaglemommy", text=True)
+
+
+def test_view_counts_and_covers_are_refreshed_from_the_list():
+    """The way it runs for real: no details(), views only, a fresh cover link from TikTok each time."""
+    state, hook = {"streams": {}, "tiktok": {"beaglemommy": {"seen": [video(1)["id"]]}}}, FakeWebhook()
+    views, looks = {"n": 0}, iter(range(100))
+    listing = lambda handle: [{**video(n), "cover": f"https://cdn/fresh{next(looks)}.jpg", "stats": {"views": views["n"]}}
+                              for n in sorted({1, 2, *extra}, reverse=True)]
+    extra = set()
+    run = lambda at: notify.check_tiktok(TIKTOK_CONFIG, state, hook, at, force=True, fetch=FakeTikTok(), list_videos=listing)
+    assert run(ON_TIME) == ["BeagleMommy uploaded a new TikTok"]
+    assert "footer" not in hook.sent[0]["embeds"][0]  # no views yet: no footer rather than a 0
+    views["n"] = 300
+    extra.add(3)  # and a new upload in the same run as the update
+    assert run(ON_TIME + timedelta(hours=1)) == ["BeagleMommy uploaded a new TikTok"]
+    [(message_id, payload)] = hook.edits
+    assert message_id == "101" and payload == {"embeds": [{
+        "title": "BeagleMommy uploaded a new TikTok!", "color": 0xDB4263, "description": video(2)["caption"],
+        "image": {"url": "https://cdn/fresh3.jpg"}, "footer": {"text": "▶️ 300 views"}, "timestamp": uploaded(2)}]}
+    followed = {post["id"]: post for post in state["tiktok"]["beaglemommy"]["posted"]}
+    assert followed[video(2)["id"]]["stats"] == {"views": 300} and followed[video(2)["id"]]["refreshes"] == 1
+
+
+def test_an_account_known_to_have_no_videos_doesnt_hide_an_outage():
+    """TikTok answering every embed with an empty list looks normal for the one account that has no videos."""
+    config = notify.TikTokConfig(accounts=("BeagleMommy", "Quiet"))
+    state = {"streams": {}, "tiktok": {"beaglemommy": {"seen": [video(1)["id"]]}, "quiet": {"seen": []}}}
+    run = lambda at: notify.check_tiktok(config, state, FakeWebhook(), at, force=True, fetch=lambda handle: {
+        "video_count": 0 if handle == "quiet" else 10, "avatar": ""}, list_videos=lambda handle: [])
+    run(ON_TIME)
+    with pytest.raises(ConfigError, match="hasn't been able to read any TikTok video list"):
+        run(ON_TIME + timedelta(hours=3))
+
+
+def test_hours_without_a_readable_list_fail_one_run():
+    state, hook = {"streams": {}, "tiktok": {"beaglemommy": {"seen": [video(1)["id"]]}}}, FakeWebhook()
+    listing = FakeListing(1)
+    listing.fail = HttpError(403, "Security Check", "x")
+    run = lambda at: notify.check_tiktok(TIKTOK_CONFIG, state, hook, at, force=True, fetch=FakeTikTok(10),
+                                         list_videos=listing)
+    run(ON_TIME)
+    assert state["tiktok_trouble"] == {"since": notify.iso(ON_TIME)}
+    run(ON_TIME + timedelta(hours=2, minutes=59))
+    with pytest.raises(ConfigError, match="hasn't been able to read any TikTok video list since"):
+        run(ON_TIME + timedelta(hours=3))  # GitHub emails the owner about the failed run
+    run(ON_TIME + timedelta(hours=9))  # once is enough
+    listing.fail = None
+    run(ON_TIME + timedelta(hours=10))  # it works again: a later outage gets its own email
+    assert "tiktok_trouble" not in state
+
+
+def test_posts_counted_differently_are_left_as_they_are():
+    """Posts made with urlebird's likes and comments aren't rewritten to show views only."""
+    posted = {"id": video(1)["id"], "message_id": "55", "posted_at": notify.iso(ON_TIME - timedelta(hours=2)),
+              "stats": {"likes": 3, "comments": 1, "views": 50}, "refreshes": 0}
+    state = {"streams": {}, "tiktok": {"beaglemommy": {"seen": [video(1)["id"]], "posted": [posted]}}}
+    hook = FakeWebhook()
+    listing = lambda handle: [{**video(1), "stats": {"views": 90}}]
+    notify.check_tiktok(TIKTOK_CONFIG, state, hook, ON_TIME, fetch=FakeTikTok(), list_videos=listing)
+    assert hook.edits == [] and "posted" not in state["tiktok"]["beaglemommy"]
+
+
+def test_a_cut_off_error_page_still_reports_its_status(monkeypatch):
+    for failure in (http.client.IncompleteRead(b"<html>half a page"), ConnectionResetError(10054, "reset")):
+        class CutOff(notify.urllib.error.HTTPError):
+            def read(self, *args):
+                raise failure
+
+        def urlopen(request, timeout):
+            raise CutOff(request.full_url, 503, "Service Unavailable", {}, None)
+        monkeypatch.setattr(notify.urllib.request, "urlopen", urlopen)
+        with pytest.raises(HttpError) as caught:
+            notify.http("GET", "https://www.tiktok.com/embed/@beaglemommy", text=True)
+        assert caught.value.status == 503
+
+
+def test_a_refresh_discord_doesnt_answer_is_tried_again_without_failing_the_run(capsys):
+    """Regression: a dropped edit failed the run and cost the account its new uploads until the next check."""
+    posted = {"id": video(1)["id"], "message_id": "55", "posted_at": notify.iso(ON_TIME - timedelta(hours=2)),
+              "stats": {"views": 50}, "refreshes": 0}
+    state = {"streams": {}, "tiktok": {"beaglemommy": {"seen": [video(1)["id"]], "posted": [posted]}}}
+    hook = FakeWebhook()
+    listing = lambda handle: [{**video(n), "stats": {"views": 90}} for n in (2, 1)]
+    run = lambda: notify.check_tiktok(TIKTOK_CONFIG, state, hook, ON_TIME, fetch=FakeTikTok(), list_videos=listing)
+    hook.fail_edit = notify.urllib.error.URLError("RemoteDisconnected: closed")
+    assert run() == ["BeagleMommy uploaded a new TikTok"]  # video 2 still gets its post
+    assert "couldn't refresh the counts" in capsys.readouterr().out
+    assert state["tiktok"]["beaglemommy"]["posted"][0]["refreshes"] == 0  # not counted as done
+    hook.fail_edit = None
+    assert run() == []
+    assert [message_id for message_id, payload in hook.edits] == ["55"]
+
+
+def test_checks_between_the_quarter_hours_dont_time_outages():
+    """Regression: a new account that couldn't be read at all switched the outage timer on and off (a commit each)."""
+    config = notify.TikTokConfig(accounts=("BeagleMommy", "Broken"))
+    state = {"streams": {}, "tiktok": {"beaglemommy": {"seen": [video(1)["id"]]}}}
+
+    def listing(handle):
+        if handle == "broken":
+            raise HttpError(403, "Security Check", "x")
+        return [video(1)]
+
+    def no_profile(handle):
+        raise notify.TikTokError("its profile can't be read either")
+    notify.check_tiktok(config, state, FakeWebhook(), OFF_TIME, fetch=no_profile, list_videos=listing)
+    assert "tiktok_trouble" not in state and "broken" not in state["tiktok"]  # looked at, but nothing to remember
+    notify.check_tiktok(config, state, FakeWebhook(), ON_TIME, fetch=no_profile, list_videos=listing)
+    assert "tiktok_trouble" not in state  # beaglemommy's list was read
+
+
+def test_a_slow_check_between_the_quarter_hours_keeps_where_the_last_real_one_stopped(monkeypatch, capsys):
+    config = notify.TikTokConfig(accounts=("One", "New", "Newer"))
+    state = {"streams": {}, "tiktok": {"one": {"seen": [video(1)["id"]]}}, "tiktok_resume": "one"}
+    clock = [0, 200]  # out of time by the first new account
+    monkeypatch.setattr(notify.time, "monotonic", lambda: clock.pop(0) if len(clock) > 1 else clock[0])
+    notify.check_tiktok(config, state, FakeWebhook(), OFF_TIME, fetch=FakeTikTok(), list_videos=lambda handle: [video(1)])
+    assert state["tiktok_resume"] == "one"
+    assert "the next check starts with the accounts not looked at: @new, @newer" in capsys.readouterr().out
+
+
+def test_removing_every_tiktok_account_forgets_its_outage_timer():
+    state = {"streams": {}, "tiktok": {"beaglemommy": {"seen": []}},
+             "tiktok_trouble": {"since": notify.iso(ON_TIME - timedelta(days=9))}, "tiktok_resume": "beaglemommy"}
+    assert notify.run_tiktok(Config(streamers=()), state, ON_TIME, force=True) == []
+    assert state == {"streams": {}}  # an account added later doesn't inherit a 9-day-old outage
+
+
+def test_a_first_upload_announced_while_counting_isnt_repeated_when_the_list_lags():
+    """Regression: an account with no videos trusted its empty list even after its count had gone up."""
+    state, hook = {"streams": {}, "tiktok": {"beaglemommy": {"seen": []}}}, FakeWebhook()
+    listing, counts = FakeListing(), FakeTikTok(0)
+    run = lambda at: notify.check_tiktok(TIKTOK_CONFIG, state, hook, at, force=True, fetch=counts, list_videos=listing)
+    listing.fail = HttpError(503, "down", "x")
+    run(ON_TIME - timedelta(hours=2))  # counting begins at 0 videos
+    counts.count = 1
+    run(ON_TIME)  # the first upload gets the short notice
+    assert len(hook.sent) == 1 and "description" not in hook.sent[0]["embeds"][0]
+    listing.fail = None
+    run(ON_TIME + timedelta(minutes=15))  # the list is back but doesn't show the upload yet
+    assert "lite_announced_at" in state["tiktok"]["beaglemommy"]
+    listing.numbers.append(1)
+    run(ON_TIME + timedelta(minutes=30))
+    assert len(hook.sent) == 1 and state["tiktok"]["beaglemommy"] == {"seen": [video(1)["id"]]}
 
 
 def test_a_failed_send_in_a_batch_doesnt_repeat_the_ones_already_posted():
@@ -715,7 +941,8 @@ def test_a_video_list_outage_neither_loses_nor_repeats_announcements():
     at = lambda unix: datetime.fromtimestamp(unix, timezone.utc)
     listing.fail = HttpError(503, "down", "x")
     run(at(video(1)["created"] + 0.5))  # the list goes down: the video count takes over, history is kept
-    assert state["tiktok"]["beaglemommy"] == {"seen": [video(1)["id"]], "video_count": 10}
+    assert state["tiktok"]["beaglemommy"] == {"seen": [video(1)["id"]], "video_count": 10,
+                                              "counting_since": notify.iso(at(video(1)["created"] + 0.5))}
     listing.numbers.append(2)
     counts.count = 11
     run(at(video(2)["created"]))  # an upload during the outage gets the short announcement
@@ -725,7 +952,7 @@ def test_a_video_list_outage_neither_loses_nor_repeats_announcements():
     run(at(video(3)["created"] + 60))  # the list is back: video 2 isn't repeated, video 3 gets the full post
     assert len(hook.sent) == 2 and hook.sent[1]["embeds"][0]["description"] == "full post"
     assert {video(2)["id"], video(3)["id"]} <= set(state["tiktok"]["beaglemommy"]["seen"])
-    assert "video_count" not in state["tiktok"]["beaglemommy"] and "lite_announced_at" not in state["tiktok"]["beaglemommy"]
+    assert set(state["tiktok"]["beaglemommy"]) == {"seen"}  # no counting leftovers
 
 
 def test_a_new_webhook_starts_clean_in_the_new_channel(monkeypatch):
@@ -746,10 +973,15 @@ def test_a_new_webhook_starts_clean_in_the_new_channel(monkeypatch):
     assert "posted" not in state["tiktok"]["x"] and state["tiktok"]["x"]["seen"] == ["1"]
 
 
-def test_tiktok_footer_shows_likes_and_comments():
+def test_tiktok_footer_shows_the_counts_there_are_and_the_upload_time():
     embed = notify.tiktok_video_embed("X", {"caption": "c", "stats": {"likes": 28, "comments": 7, "views": 561}})
     assert embed["footer"] == {"text": "❤️ 28 · 💬 7"}
+    assert notify.tiktok_video_embed("X", {"stats": {"views": 15300}})["footer"] == {"text": "▶️ 15.3K views"}
+    assert notify.tiktok_video_embed("X", {"stats": {"views": 1}})["footer"] == {"text": "▶️ 1 view"}
+    assert "footer" not in notify.tiktok_video_embed("X", {"stats": {"views": 0}})  # never a misleading 0
     assert "footer" not in notify.tiktok_video_embed("X", {"caption": "c"})
+    embed = notify.tiktok_video_embed("X", {"created": 7715854372013444385 >> 32})  # uploaded 2026-12-05 16:15 UTC
+    assert embed["timestamp"].startswith("2026-12-05T16:15") and "timestamp" not in notify.tiktok_video_embed("X", {})
     assert [notify.compact(n) for n in (0, 999, 1000, 1234, 15300, 1_500_000, 2_000_000_000)] == [
         "0", "999", "1K", "1.2K", "15.3K", "1.5M", "2B"]
 
@@ -838,7 +1070,7 @@ def test_state_is_only_written_when_it_changes(tmp_path):
 def apis():
     calls = []
     live = {"1": stream()}
-    tiktok = SimpleNamespace(count=104, videos=None, urlebird=None)
+    tiktok = SimpleNamespace(count=104, videos=None, embed=None)
     discord = SimpleNamespace(failing_edits=0)
 
     class Handler(BaseHTTPRequestHandler):
@@ -892,15 +1124,11 @@ def apis():
 
         def do_GET(self):
             calls.append(("GET", self.path, ""))
-            if self.path == "/user/beaglemommy/":
-                if tiktok.urlebird is None:
+            if self.path == "/embed/@beaglemommy":
+                if tiktok.embed is None:
                     return self.reply(404, None)
-                cards = [urlebird_card(i, author="beaglemommy", caption="short", cover=f"https://cdn/{i}.jpg", slug="clip-",
-                                       views="9", likes="5", comments="2") for i in tiktok.urlebird]
-                return self.reply(200, urlebird_page(*cards, handle="BeagleMommy"), "text/html")
-            if self.path.startswith("/video/clip-"):
-                video_id = self.path.rstrip("/").rsplit("-", 1)[1]
-                return self.reply(200, urlebird_video_page(f"caption of {video_id}", "beaglemommy"), "text/html")
+                items = [embed_item(i, desc=f"caption of {i}", author="beaglemommy", views=9) for i in tiktok.embed]
+                return self.reply(200, embed_page("beaglemommy", items), "text/html")
             if self.path.startswith("/tiktok/videos?account="):
                 if tiktok.videos is None:
                     return self.reply(404, {"connected": False})
@@ -944,8 +1172,7 @@ def repo(tmp_path, monkeypatch, apis):
     monkeypatch.setattr(notify, "TWITCH_REVOKE_URL", f"{apis.base}/oauth2/revoke")
     monkeypatch.setattr(notify, "TWITCH_API", f"{apis.base}/helix")
     monkeypatch.setattr(notify, "TIKTOK_PROFILE_URL", f"{apis.base}/@{{}}")
-    monkeypatch.setattr(notify, "URLEBIRD_URL", f"{apis.base}/user/{{}}/")
-    monkeypatch.setattr(notify, "URLEBIRD_VIDEO_URL", f"{apis.base}/video/{{}}/")
+    monkeypatch.setattr(notify, "TIKTOK_EMBED_URL", f"{apis.base}/embed/@{{}}")
     monkeypatch.setattr(notify, "DISCORD_API", f"{apis.base}/api")
     monkeypatch.setenv("TWITCH_CLIENT_ID", "cid")
     monkeypatch.setenv("TWITCH_CLIENT_SECRET", "secret")
@@ -956,6 +1183,11 @@ def repo(tmp_path, monkeypatch, apis):
     monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
     monkeypatch.delenv("RUN_SOURCE", raising=False)
     return tmp_path
+
+
+def recent_id(minutes_ago, number):
+    """A TikTok video id for an upload that many minutes ago (the upload time is in its upper 32 bits)."""
+    return str(((int(time.time()) - minutes_ago * 60) << 32) | number)
 
 
 def webhook_posts(apis, number):
@@ -991,23 +1223,37 @@ def test_main_posts_and_saves_state(repo, apis, monkeypatch):
         "changed=true\nsummary=BeagleMommy uploaded a new TikTok\n")
 
 
-def test_main_finds_new_tiktoks_through_urlebird(repo, apis, monkeypatch):
+def test_main_finds_new_tiktoks_through_the_embed(repo, apis, monkeypatch):
     monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
-    apis.tiktok.urlebird = ["7686796925315697952"]
+    first, second = recent_id(60, 1), recent_id(5, 2)
+    apis.tiktok.embed = [first]
     assert notify.main() == 0
-    assert json.loads((repo / "state.json").read_text(encoding="utf-8"))["tiktok"] == {
-        "beaglemommy": {"seen": ["7686796925315697952"]}}
-    apis.tiktok.urlebird = ["7686796925315697952", "7690000000000000001"]
+    assert json.loads((repo / "state.json").read_text(encoding="utf-8"))["tiktok"] == {"beaglemommy": {"seen": [first]}}
+    apis.tiktok.embed = [first, second]
     assert notify.main() == 0
     [post] = webhook_posts(apis, 2)
     assert post["embeds"][0] == {"title": "BeagleMommy uploaded a new TikTok!", "color": 0xDB4263,
-                                 "description": "caption of 7690000000000000001",
-                                 "image": {"url": "https://cdn/7690000000000000001.jpg"},
-                                 "footer": {"text": "❤️ 5 · 💬 2"}}
-    assert post["components"][0]["components"][0]["url"] == "https://www.tiktok.com/@beaglemommy/video/7690000000000000001"
+                                 "description": f"caption of {second}",
+                                 "image": {"url": f"https://p16-sign.tiktokcdn.com/{second}.image?x-expires=1"},
+                                 "footer": {"text": "▶️ 9 views"},
+                                 "timestamp": notify.iso(datetime.fromtimestamp(int(second) >> 32, timezone.utc))}
+    assert post["components"][0]["components"][0]["url"] == f"https://www.tiktok.com/@beaglemommy/video/{second}"
     assert post["username"] == "Lil Nao" and post["allowed_mentions"] == {"parse": []}
     [followed] = json.loads((repo / "state.json").read_text(encoding="utf-8"))["tiktok"]["beaglemommy"]["posted"]
-    assert (followed["id"], followed["message_id"], followed["stats"]) == ("7690000000000000001", "777", {"views": 9, "likes": 5, "comments": 2})
+    assert (followed["id"], followed["message_id"], followed["stats"]) == (second, "777", {"views": 9})
+
+
+def test_main_fails_once_when_tiktok_stays_unreadable(repo, apis, monkeypatch, capsys):
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")  # TikTok is looked at whatever the minute
+    since = notify.iso(datetime.now(timezone.utc) - timedelta(hours=4))
+    (repo / "state.json").write_text(json.dumps({"streams": {}, "tiktok_trouble": {"since": since},
+                                                 "tiktok": {"beaglemommy": {"seen": ["1"], "video_count": 104}}}),
+                                     encoding="utf-8")
+    assert notify.main() == 1  # the embed answers 404 here: still unreadable, four hours on
+    assert "::error::Lil Nao hasn't been able to read any TikTok video list since" in capsys.readouterr().out
+    state = json.loads((repo / "state.json").read_text(encoding="utf-8"))
+    assert state["tiktok_trouble"] == {"since": since, "alerted": True}  # saved, so the next run doesn't fail again
+    assert notify.main() == 0
 
 
 def test_main_with_tiktoks_official_api(repo, apis, monkeypatch):
@@ -1066,7 +1312,8 @@ def test_send_test_posts_samples_without_pinging_or_saving(repo, apis):
     (repo / "config.toml").write_text(
         '[twitch]\nstreamers = []\nping = "everyone"\nname = "Lil Kifu"\n'
         '[tiktok]\naccounts = ["BeagleMommy"]\nping = "everyone"\nname = "Lil Nao"\n', encoding="utf-8")
-    apis.tiktok.urlebird = ["7686796925315697952", "7690000000000000001"]
+    newest = recent_id(5, 2)
+    apis.tiktok.embed = [recent_id(60, 1), newest]
     assert notify.send_test("CarolinaWWM", "@beaglemommy", wait=0) == 0
 
     live = webhook_posts(apis, 1)[-1]
@@ -1082,8 +1329,8 @@ def test_send_test_posts_samples_without_pinging_or_saving(repo, apis):
 
     [post] = webhook_posts(apis, 2)
     assert post["embeds"][0]["title"] == "BeagleMommy uploaded a new TikTok!"  # spelled as in config.toml
-    assert post["embeds"][0]["description"] == "caption of 7690000000000000001"  # the newest upload
-    assert post["embeds"][0]["footer"] == {"text": "❤️ 5 · 💬 2"}
+    assert post["embeds"][0]["description"] == f"caption of {newest}"  # the newest upload
+    assert post["embeds"][0]["footer"] == {"text": "▶️ 9 views"}
     assert "content" not in post and post["allowed_mentions"] == {"parse": []}
     assert not (repo / "state.json").exists()  # the real checks never hear of it
     assert ("POST", "/oauth2/revoke") in [call[:2] for call in apis.calls]
@@ -1098,7 +1345,7 @@ def test_send_test_keeps_trying_to_end_the_sample(repo, apis, monkeypatch):
 
 
 def test_send_test_reports_what_it_couldnt_do(repo, apis, capsys):
-    assert notify.send_test("nobody_here", "beaglemommy", wait=0) == 1  # urlebird is down
+    assert notify.send_test("nobody_here", "beaglemommy", wait=0) == 1  # the embed answers 404 here
     out = capsys.readouterr().out
     assert "::error::There's no Twitch user called 'nobody_here'" in out
     assert "::error::TikTok test: HTTP 404" in out

@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import ssl
 import sys
 import time
 import tomllib
@@ -24,7 +25,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from html import unescape
+from http.client import HTTPException
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -33,8 +34,7 @@ TWITCH_TOKEN_URL = "https://id.twitch.tv/oauth2/token"
 TWITCH_REVOKE_URL = "https://id.twitch.tv/oauth2/revoke"
 TWITCH_API = "https://api.twitch.tv/helix"
 TIKTOK_PROFILE_URL = "https://www.tiktok.com/@{}"
-URLEBIRD_URL = "https://urlebird.com/user/{}/"
-URLEBIRD_VIDEO_URL = "https://urlebird.com/video/{}/"
+TIKTOK_EMBED_URL = "https://www.tiktok.com/embed/@{}"
 DISCORD_API = "https://discord.com/api/v10"
 USER_AGENT = "DiscordBot (https://github.com, 1.0) LilKifu"
 BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -49,8 +49,11 @@ TIKTOK_EVERY = 15                    # minutes between TikTok checks; TikTok blo
 LIST_KEEP = 20                       # newest videos looked at per TikTok account
 SEEN_KEEP = 60                       # video ids remembered per TikTok account (must stay above LIST_KEEP)
 MAX_POSTS_PER_CHECK = 3              # never flood the channel, e.g. after a long outage
-URLEBIRD_PAUSE = 2                   # seconds before each request to urlebird, which answers bursts with 429s
-# A new video has hardly any likes yet, so its post is updated this long after posting.
+TIKTOK_PAUSE = 3                     # seconds before each request to TikTok's embed pages
+TIKTOK_BUDGET = 150                  # seconds a TikTok check may take: the whole job gets 5 minutes
+MAX_NEW_AGE = timedelta(days=2)      # an older video that wasn't seen before (a pinned one) isn't new
+ALARM_AFTER = timedelta(hours=3)     # this long without a readable video list fails one run (email)
+# A new video has hardly any views yet, so its post is updated this long after posting.
 STATS_REFRESH = (timedelta(hours=1), timedelta(hours=3), timedelta(hours=6), timedelta(hours=24))
 KEEPALIVE = timedelta(days=25)       # commit at least this often; GitHub pauses idle schedules after 60 days
 UNKNOWN_WEBHOOK, UNKNOWN_MESSAGE = 10015, 10008  # Discord error codes
@@ -59,8 +62,6 @@ _LOGIN_RE = re.compile(r"[A-Za-z0-9_]{1,25}")
 _TIKTOK_RE = re.compile(r"[A-Za-z0-9_.]{2,24}")
 _WEBHOOK_RE = re.compile(
     r"https://(?:(?:canary|ptb)\.)?discord(?:app)?\.com/api(?:/v\d+)?/webhooks/(\d+)/([\w-]+)/?")
-# /video/<id>/ or /video/<caption-slug>-<id>/. Not TikTok's /video/tos/... file links, whose numbers aren't ids.
-_URLEBIRD_LINK_RE = re.compile(r'href="[^"]*/video/([^"/]*?(\d{18,20}))/"')
 
 
 class ConfigError(Exception):
@@ -107,12 +108,17 @@ def http(method: str, url: str, *, headers: dict | None = None, form: dict | Non
                 return raw.decode("utf-8", errors="replace")
             return json.loads(raw) if raw else None
         except urllib.error.HTTPError as e:
-            body = e.read().decode(errors="replace")
+            try:
+                body = e.read().decode(errors="replace")
+            except (HTTPException, OSError):  # the error page itself was cut off: the status code still counts
+                body = ""
             wait = _retry_after(e, body)
             if e.code == 429 and wait is not None and wait <= 10 and attempt < 2:
                 time.sleep(wait)
                 continue
             raise HttpError(e.code, body, _redact(url)) from None
+        except (HTTPException, ConnectionError, ssl.SSLError) as e:  # dropped or cut off: an outage, like a timeout
+            raise urllib.error.URLError(f"{type(e).__name__}: {e}") from None
     raise AssertionError("unreachable")
 
 
@@ -179,84 +185,42 @@ class Twitch:
             pass
 
 
-def urlebird_videos(handle: str) -> list[dict]:
-    """Recent videos of a TikTok account, newest first, read from urlebird.com.
+def tiktok_embed_videos(handle: str) -> list[dict]:
+    """Recent public videos of a TikTok account, newest first, from TikTok's creator-profile embed.
 
-    TikTok hides its video lists from data-centre IPs such as GitHub's; urlebird, a public TikTok
-    viewer, still shows them. Each video is a card naming its author, with a short caption, the
-    cover and the counts. A page full of cards that can't be read is an error, never "no videos".
+    That is the card websites show when they embed a creator: up to three pinned posts and about
+    the ten newest. Its data isn't a documented API, so anything unexpected is an error, never "no
+    videos". A TikTok video id carries its upload time in the upper 32 bits.
     """
-    html = _urlebird_page(URLEBIRD_URL.format(handle))
-    if f"@{handle.lower()}" not in html.lower():
-        raise TikTokError("urlebird answered with an unexpected page (blocked or changed?)")
-    videos = {}
-    for card in html.split('<div class="img">')[1:]:
-        video = _urlebird_card(card)
-        if video and video.pop("author") == handle.lower():  # the page can also show other accounts' videos
-            videos[video["id"]] = video
-    if not videos and _URLEBIRD_LINK_RE.search(html):
-        raise TikTokError("urlebird's page has videos but none can be read (did its layout change?)")
-    return sorted(videos.values(), key=lambda video: int(video["id"]), reverse=True)
-
-
-def _urlebird_page(url: str) -> str:
-    time.sleep(URLEBIRD_PAUSE)
-    return http("GET", url, text=True, headers={"User-Agent": BROWSER_UA, "Accept-Language": "en-US,en;q=0.9"})
-
-
-def _urlebird_card(card: str) -> dict | None:
-    link = _URLEBIRD_LINK_RE.search(card)
-    author = re.search(r'class="author-name">\s*<a href="[^"]*/user/([^/"]+)/"', card)
-    if not link or not author:
-        return None
-    # A TikTok video id carries its upload time in the upper 32 bits.
-    video = {"id": link[2], "created": int(link[2]) >> 32, "author": author[1].lower(), "page": link[1]}
-    if cover := re.search(r'<img src="([^"]+)"', card):
-        video["cover"] = unescape(cover[1])
-    if caption := re.search(r'/video/[^"]*"[^>]*>\s*<span>(.*?)</span>', card, re.S):
-        video["caption"] = _page_text(caption[1])
-    stats = {}
-    for icon, name in (("play", "views"), ("heart", "likes"), ("comment", "comments")):
-        if count := re.search(rf'fa-{icon}"[^>]*></i>\s*([\d.,]+[KMB]?)', card):
-            stats[name] = _urlebird_count(count[1])
-    if stats:
-        video["stats"] = stats
-    return video
-
-
-def _urlebird_count(text: str) -> int:
-    """urlebird shows 95, 1.98K or 2.3M."""
-    scale = {"K": 1_000, "M": 1_000_000, "B": 1_000_000_000}.get(text[-1], 1)
-    return round(float(text.rstrip("KMB").replace(",", "")) * scale)
-
-
-def _page_text(text: str) -> str:
-    """Text from a urlebird page, which sometimes escapes captions twice (Genie&amp;szlig;)."""
-    return unescape(unescape(text)).strip()
-
-
-def _page_meta(html: str, name: str) -> str:
-    found = re.search(rf'<meta[^>]+property="{name}"[^>]*content="([^"]*)"', html)
-    return _page_text(found[1]) if found else ""
-
-
-def tiktok_video_details(handle: str, video: dict) -> dict | None:
-    """The video's link and full caption. None only if its urlebird page names another account.
-
-    The list already has a short caption, the cover and the counts, so a page that can't be read
-    or doesn't say something only makes the caption shorter. It must never cost a post.
-    """
-    details = {**video, "url": f"https://www.tiktok.com/@{handle}/video/{video['id']}"}
+    time.sleep(TIKTOK_PAUSE)
+    html = http("GET", TIKTOK_EMBED_URL.format(handle), text=True,
+                headers={"User-Agent": BROWSER_UA, "Accept-Language": "en-US,en;q=0.9"})
+    found = re.search(r'<script id="__FRONTITY_CONNECT_STATE__"[^>]*>(.*?)</script>', html, re.S)
+    if not found:
+        raise TikTokError("TikTok's embed page has no video data (blocked or changed?)")
     try:
-        # A link can hold the caption in any script, and may or may not be percent-encoded already.
-        html = _urlebird_page(URLEBIRD_VIDEO_URL.format(urllib.parse.quote(video.get("page") or video["id"], safe="%")))
-    except (HttpError, urllib.error.URLError, TimeoutError, ValueError) as e:
-        warn(f"TikTok @{handle}: using the short caption, the video's page isn't answering ({e})")
-        return details
-    author = re.search(r"\(@([\w.]+)\)$", _page_meta(html, "og:description"))
-    if author and author[1].lower() != handle.lower():
-        return None
-    return {**details, "caption": _page_meta(html, "og:title") or video.get("caption") or ""}
+        page = json.loads(found[1])["source"]["data"][f"/embed/@{handle}"]
+        owner, items = page["userInfo"]["uniqueId"], page["videoList"]
+    except (ValueError, KeyError, TypeError) as e:
+        raise TikTokError(f"TikTok's embed data changed or reports an error ({type(e).__name__}: {e})") from None
+    if page.get("isError") or str(owner).lower() != handle.lower() or not isinstance(items, list):
+        raise TikTokError("TikTok's embed page reports an error, another account or no video list")
+    videos, listed = [], set()
+    for item in items:
+        video_id = str(item.get("id", "")) if isinstance(item, dict) else ""
+        if (not video_id.isdigit() or video_id in listed or item.get("privateItem")
+                or str(item.get("authorUniqueId", "")).lower() != handle.lower()):
+            continue  # private, someone else's, unreadable, or already listed (pinned and among the newest)
+        listed.add(video_id)
+        kind = "video" if item.get("playAddr") else "photo"  # photo posts have no video file
+        video = {"id": video_id, "created": int(video_id) >> 32, "caption": str(item.get("desc") or "").strip(),
+                 "url": f"https://www.tiktok.com/@{handle}/{kind}/{video_id}"}
+        if cover := item.get("coverUrl") or item.get("originCoverUrl"):  # the origin one can be a black first frame
+            video["cover"] = str(cover)
+        if isinstance(item.get("playCount"), int):
+            video["stats"] = {"views": item["playCount"]}
+        videos.append(video)
+    return sorted(videos, key=lambda video: int(video["id"]), reverse=True)
 
 
 def tiktok_profile(handle: str) -> dict:
@@ -537,7 +501,7 @@ def tiktok_message(config: TikTokConfig, account: str, avatar: str, new_posts: i
 
 
 def tiktok_video_message(config: TikTokConfig, account: str, video: dict) -> dict:
-    """The video's caption, cover, like and comment counts, and a direct link."""
+    """The video's caption, cover, counts, upload time and a direct link."""
     return _tiktok_payload(config, tiktok_video_embed(account, video),
                            video.get("url") or TIKTOK_PROFILE_URL.format(account.lower()))
 
@@ -552,6 +516,10 @@ def tiktok_video_embed(account: str, video: dict) -> dict:
     stats = video.get("stats") or {}
     if "likes" in stats or "comments" in stats:  # shown under the cover
         embed["footer"] = {"text": f"❤️ {compact(stats.get('likes', 0))} · 💬 {compact(stats.get('comments', 0))}"}
+    elif stats.get("views"):  # all TikTok's embed has; no footer rather than a misleading 0
+        embed["footer"] = {"text": f"▶️ {compact(stats['views'])} view{'' if stats['views'] == 1 else 's'}"}
+    if video.get("created"):  # Discord shows it next to the footer, in each reader's own time zone
+        embed["timestamp"] = iso(datetime.fromtimestamp(video["created"], timezone.utc))
     return embed
 
 
@@ -723,11 +691,12 @@ def announce_videos(config: TikTokConfig, entry: dict, account: str, videos: lis
                     details=None, now: datetime | None = None) -> list[str]:
     """Post the videos that weren't there last time. The first look only remembers what is there.
 
-    details(video) fills in caption, cover and link when the list only has ids; it returns None for
-    a video that turns out to belong to another account. Posts that show like and comment counts
-    are remembered (with now) so refresh_tiktok_stats can update those counts later.
+    details(video) fills in what the list lacks; it returns None for a video that turns out to
+    belong to another account. With now, a video older than MAX_NEW_AGE is never new (a pinned old
+    one, say), and posts with counts are remembered so refresh_tiktok_stats can update them later.
     """
     entry.pop("video_count", None)  # if this source goes away, counting starts fresh instead of re-announcing
+    counting_since = entry.pop("counting_since", None)
     videos = videos[:LIST_KEEP]  # newest first; a long page would otherwise outgrow what is remembered
     ids = [video["id"] for video in videos]
     seen = entry.get("seen")
@@ -737,9 +706,16 @@ def announce_videos(config: TikTokConfig, entry: dict, account: str, videos: lis
         return []
     new = sorted((video for video in videos if video["id"] not in seen), key=lambda video: video.get("created") or 0)
     lite_announced_at = entry.pop("lite_announced_at", None)
-    if lite_announced_at:  # uploads from before then were already announced (briefly) while the list was down
+    if lite_announced_at:  # uploads from when counting began until then were already announced (briefly)
+        start = parse_time(counting_since).timestamp() if counting_since else float("-inf")
         cutoff = parse_time(lite_announced_at).timestamp()
-        new = [video for video in new if (video.get("created") or 0) > cutoff]
+        new = [video for video in new if not start < (video.get("created") or 0) <= cutoff]
+    if now is not None:
+        too_old = (now - MAX_NEW_AGE).timestamp()
+        for video in [video for video in new if video.get("created") and video["created"] < too_old]:
+            warn(f"TikTok @{account}: not announcing video {video['id']}, it is more than "
+                 f"{MAX_NEW_AGE.days} days old (pinned again?)")
+            new.remove(video)
     unsettled = {video["id"] for video in new}  # ids not posted yet; they stay unseen so a later check retries
     changes: list[str] = []
     try:
@@ -779,13 +755,15 @@ def announce_videos(config: TikTokConfig, entry: dict, account: str, videos: lis
                 entry.setdefault("posted", []).append({"id": video["id"], "message_id": message_id,
                                                        "posted_at": iso(now), "stats": video["stats"], "refreshes": 0})
     finally:
-        entry["seen"] = ([i for i in ids if i not in unsettled] + [i for i in seen if i not in ids])[:SEEN_KEEP]
+        updated = ([i for i in ids if i not in unsettled] + [i for i in seen if i not in ids])[:SEEN_KEEP]
+        if set(updated) != set(seen):  # the same ids in another order (an older copy of the list) aren't worth a commit
+            entry["seen"] = updated
     return changes
 
 
 def refresh_tiktok_stats(entry: dict, account: str, videos: list[dict], webhook: Webhook, now: datetime,
                          details) -> None:
-    """Update the like and comment counts of recent posts 1, 3, 6 and 24 hours after posting."""
+    """Update the counts (and the expiring cover link) of recent posts 1, 3, 6 and 24 hours after posting."""
     listed = {video["id"]: video for video in videos}
     following = []
     for post in entry.get("posted", []):
@@ -795,6 +773,9 @@ def refresh_tiktok_stats(entry: dict, account: str, videos: list[dict], webhook:
         following.append(post)
         video = listed.get(post["id"])
         if age < STATS_REFRESH[done] or not video or not video.get("stats"):
+            continue
+        if not set(post.get("stats") or {}) <= set(video["stats"]):
+            following.pop()  # posted with counts this list doesn't have (an older source): leave it as it is
             continue
         if video["stats"] != post.get("stats"):
             try:
@@ -813,6 +794,9 @@ def refresh_tiktok_stats(entry: dict, account: str, videos: list[dict], webhook:
                 _raise_if_webhook_gone(e, webhook)
                 warn(f"TikTok @{account}: couldn't refresh the counts ({e}); trying again later")
                 continue
+            except (urllib.error.URLError, TimeoutError) as e:  # Discord didn't answer: not worth failing the run
+                warn(f"TikTok @{account}: couldn't refresh the counts ({e}); trying again later")
+                continue
             post["stats"] = video["stats"]
         post["refreshes"] = done + 1
     if following:
@@ -823,13 +807,14 @@ def refresh_tiktok_stats(entry: dict, account: str, videos: list[dict], webhook:
 
 def check_tiktok(config: TikTokConfig, state: dict, webhook: Webhook, now: datetime, *,
                  force: bool = False, fetch=tiktok_profile, fetch_videos=tiktok_videos,
-                 list_videos=urlebird_videos, details=tiktok_video_details) -> list[str]:
+                 list_videos=tiktok_embed_videos, details=None) -> list[str]:
     """Announce new TikTok posts. Accounts are looked at about every TIKTOK_EVERY minutes.
 
-    New videos are found and described through urlebird, so each post shows the caption, cover,
-    counts and a direct link. Accounts connected to TikTok's official API (optional, through the
-    panel Worker) use that instead. If neither works, the video count on the public profile page
-    still tells that something new was uploaded.
+    New videos come from TikTok's creator-profile embed, so each post shows the caption, cover,
+    views, upload time and a direct link. Accounts connected to TikTok's official API (optional,
+    through the panel Worker) use that instead. If neither works, the video count on the public
+    profile page still tells that something new was uploaded, and after ALARM_AFTER of nothing but
+    that, one run fails so that GitHub emails the owner.
     """
     entries: dict[str, dict] = state.setdefault("tiktok", {})
     wanted = {account.lower(): account for account in config.accounts}
@@ -839,9 +824,21 @@ def check_tiktok(config: TikTokConfig, state: dict, webhook: Webhook, now: datet
     due = force or tiktok_due(now)
     changes: list[str] = []
     unexpected = None
-    for handle, account in wanted.items():
+    lists_read = lists_empty = lists_unreadable = 0
+    order = list(wanted)
+    if due and (resume := state.pop("tiktok_resume", None)) in wanted:  # the last check ran out of time there
+        order = order[order.index(resume):] + order[:order.index(resume)]
+    started = time.monotonic()
+    for position, handle in enumerate(order):
+        account = wanted[handle]
         if not due and handle in entries:
             continue
+        if time.monotonic() - started > TIKTOK_BUDGET:
+            if due:  # between the quarter hours only new accounts are looked at, and the next check does that anyway
+                state["tiktok_resume"] = handle
+            warn("TikTok is slow right now, so the next check starts with the accounts not looked at: "
+                 + ", ".join("@" + skipped for skipped in order[position:] if due or skipped not in entries))
+            break
         if config.api:
             try:
                 videos = fetch_videos(config.api, handle)
@@ -853,13 +850,22 @@ def check_tiktok(config: TikTokConfig, state: dict, webhook: Webhook, now: datet
                 continue
         try:
             listed = list_videos(handle)
+            known = entries.get(handle, {})
+            if not listed and (known.get("seen") != [] or "lite_announced_at" in known):
+                # Only an account known to have no videos may list none, and not after its count went up.
+                raise TikTokError("it lists no videos (hidden from this IP?)")
         except (HttpError, urllib.error.URLError, TimeoutError, TikTokError, ValueError) as e:
-            warn(f"TikTok @{handle}: urlebird isn't answering ({e}); counting videos instead")
+            lists_unreadable += 1
+            warn(f"TikTok @{handle}: the video list can't be read ({e}); counting videos instead")
         else:
-            describe = lambda video, handle=handle: details(handle, video)
+            if listed:
+                lists_read += 1
+            else:
+                lists_empty += 1
+            describe = (lambda video, handle=handle: details(handle, video)) if details else None
             entry = entries.setdefault(handle, {})
             try:
-                refresh_tiktok_stats(entry, account, listed, webhook, now, describe)
+                refresh_tiktok_stats(entry, account, listed, webhook, now, describe or (lambda video: video))
                 changes += announce_videos(config, entry, account, listed, webhook, details=describe, now=now)
             except ConfigError:
                 raise
@@ -872,8 +878,12 @@ def check_tiktok(config: TikTokConfig, state: dict, webhook: Webhook, now: datet
             warn(f"TikTok @{handle}: {e} (trying again later)")
             continue
         entry = entries.setdefault(handle, {})  # keeps "seen" and "posted" for when the video list comes back
+        if "seen" not in entry and profile["video_count"] == 0:  # the profile agrees there is nothing yet: its
+            entry["seen"] = []  # empty list can be trusted, and its first upload is announced as new
         if "video_count" not in entry:  # first count: remember where it stands, announce nothing
             entry["video_count"] = profile["video_count"]
+            if "seen" in entry:  # the short notices announce uploads after this count, not the ones in it
+                entry["counting_since"] = iso(now + timedelta(seconds=time.monotonic() - started))
             continue
         new_posts = profile["video_count"] - entry["video_count"]
         if new_posts > 0:
@@ -888,11 +898,36 @@ def check_tiktok(config: TikTokConfig, state: dict, webhook: Webhook, now: datet
                 continue  # the count stays as it was, so the next check announces it
             changes.append(f"{account} uploaded a new TikTok")
             if "seen" in entry:  # once the video list is back, don't announce these uploads a second time
+                # The run's start, not the time of this count: an upload made in between may not be counted
+                # yet (TikTok's counter can lag), and posting it twice beats never posting it.
                 entry["lite_announced_at"] = iso(now)
         entry["video_count"] = profile["video_count"]  # also follows deleted videos down
+    # Between the quarter hours only new accounts are looked at: too few to say whether TikTok is readable.
+    alarm = _tiktok_alarm(state, now, lists_read, lists_empty, lists_unreadable) if due else None
     if unexpected:
         raise unexpected  # now that everyone was checked: it fails the run, so the owner hears of it
+    if alarm:
+        raise ConfigError(alarm)
     return changes
+
+
+def _tiktok_alarm(state: dict, now: datetime, read: int, empty: int, unreadable: int) -> str | None:
+    """Remember since when no video list could be read. Once that is ALARM_AFTER ago, say so, once.
+
+    An empty list only counts as fine when nothing else failed: it is also what a soft block looks like.
+    """
+    if read or (empty and not unreadable):
+        state.pop("tiktok_trouble", None)
+        return None
+    if not unreadable:
+        return None  # nothing was looked at this time
+    trouble = state.setdefault("tiktok_trouble", {"since": iso(now)})
+    if trouble.get("alerted") or now - parse_time(trouble["since"]) < ALARM_AFTER:
+        return None
+    trouble["alerted"] = True
+    return (f"Lil Nao hasn't been able to read any TikTok video list since {trouble['since']}, so it only posts "
+            "short 'uploaded a new TikTok' notices (the warnings above say why). This run fails once so that "
+            "GitHub emails the owner; it won't fail for this again until the lists are back.")
 
 
 # --- Entry point --------------------------------------------------------------------------------
@@ -928,7 +963,7 @@ def follow_webhook_changes(state: dict) -> None:
               "streamers who are live right now get a new message")
         state["streams"] = {}
     if using["tiktok"] and known.get("tiktok") not in (None, using["tiktok"]):
-        print("Lil Nao's webhook changed: like counts of posts in the old channel are no longer updated")
+        print("Lil Nao's webhook changed: posts in the old channel are no longer updated")
         for entry in state.get("tiktok", {}).values():
             entry.pop("posted", None)
     known.update({name: fingerprint for name, fingerprint in using.items() if fingerprint})
@@ -967,7 +1002,8 @@ def run_twitch(config: Config, state: dict, now: datetime) -> list[str]:
 
 def run_tiktok(config: Config, state: dict, now: datetime, force: bool) -> list[str]:
     if not config.tiktok.accounts:
-        state.pop("tiktok", None)
+        for key in ("tiktok", "tiktok_trouble", "tiktok_resume"):  # nothing left over for accounts added later
+            state.pop(key, None)
         return []
     url = os.environ.get("DISCORD_TIKTOK_WEBHOOK_URL", "").strip()
     if not url:
@@ -1156,15 +1192,13 @@ def _test_tiktok(config: Config, name: str) -> int:
         raise ConfigError(f"{name!r} is not a TikTok username")
     label = next((account for account in config.tiktok.accounts if account.lower() == handle.lower()), handle)
     webhook = Webhook(required_env("DISCORD_TIKTOK_WEBHOOK_URL"), "DISCORD_TIKTOK_WEBHOOK_URL")
-    videos = urlebird_videos(handle.lower())
-    for video in videos[:5]:  # the newest one that really is this account's
-        details = tiktok_video_details(handle.lower(), video)
-        if details:
-            webhook.send(tiktok_video_message(replace(config.tiktok, ping=""), label, details))
-            print(f"Lil Nao: posted the latest TikTok of @{handle} as a test")
-            return 0
-    print(f"::error::Couldn't find a video of @{handle} to post")
-    return 1
+    videos = tiktok_embed_videos(handle.lower())
+    if not videos:
+        print(f"::error::Couldn't find a video of @{handle} to post")
+        return 1
+    webhook.send(tiktok_video_message(replace(config.tiktok, ping=""), label, videos[0]))  # the newest
+    print(f"Lil Nao: posted the latest TikTok of @{handle} as a test")
+    return 0
 
 
 if __name__ == "__main__":
