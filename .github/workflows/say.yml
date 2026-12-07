@@ -23,7 +23,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Post the message
-        run: python3 notify.py
+        run: python3 notify.py --say  # never the real check, even with a blank text
         env:
           SAY_TEXT: ${{ inputs.text }}
           SAY_AS: ${{ inputs.as }}

@@ -7,7 +7,8 @@ seen is remembered in state.json, which the workflow commits back whenever it ch
 
 Needs TWITCH_CLIENT_ID, TWITCH_CLIENT_SECRET, DISCORD_WEBHOOK_URL and, for TikTok,
 DISCORD_TIKTOK_WEBHOOK_URL in the environment (repository secrets on GitHub, or a .env file next
-to this script for local test runs).
+to this script for local test runs). Covers and profile pictures are only downloaded on GitHub's
+runner: a local run links them.
 """
 from __future__ import annotations
 
@@ -15,11 +16,14 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import ssl
 import sys
+import threading
 import time
 import tomllib
 import traceback
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -57,11 +61,22 @@ ALARM_AFTER = timedelta(hours=3)     # this long without a readable video list f
 STATS_REFRESH = (timedelta(hours=1), timedelta(hours=3), timedelta(hours=6), timedelta(hours=24))
 KEEPALIVE = timedelta(days=25)       # commit at least this often; GitHub pauses idle schedules after 60 days
 UNKNOWN_WEBHOOK, UNKNOWN_MESSAGE = 10015, 10008  # Discord error codes
+CARD_FLAG = 1 << 15                  # IS_COMPONENTS_V2: a message laid out with components only, no content or embeds
+CAPTION_LIMIT = 200                  # characters of a caption a TikTok card shows; the rest is on TikTok
+# Covers and profile pictures are only ever downloaded from TikTok's own image servers, over https.
+IMAGE_HOSTS = ("tiktokcdn.com", "tiktokcdn-us.com", "tiktokcdn-eu.com")
+IMAGE_TYPES = {"jpg": "image/jpeg", "png": "image/png", "webp": "image/webp", "gif": "image/gif"}  # what Discord shows
+MAX_IMAGE_BYTES = 8 * 1024 * 1024    # a cover is a few hundred KB; Discord takes larger files, this is a safety limit
+IMAGE_TIMEOUT = 10                   # seconds an image download may take in all, redirects and slow servers included
+TEST_UPDATE_WAIT = 10                # seconds before the "Test notifications" TikTok post is updated once
+TEST_WEBHOOK = "DISCORD_TEST_WEBHOOK_URL"  # "Test notifications" posts in this private channel by default
+REAL_CHANNELS = "The real channels"  # test.yml's other choice: Lil Kifu's and Lil Nao's own webhooks
+SAY_AS = {"Lil Nao (TikTok)": "tiktok", "Lil Kifu (Twitch)": "twitch"}  # say.yml's choices, and whose webhook
 
 _LOGIN_RE = re.compile(r"[A-Za-z0-9_]{1,25}")
 _TIKTOK_RE = re.compile(r"[A-Za-z0-9_.]{2,24}")
-_WEBHOOK_RE = re.compile(
-    r"https://(?:(?:canary|ptb)\.)?discord(?:app)?\.com/api(?:/v\d+)?/webhooks/(\d+)/([\w-]+)/?")
+_WEBHOOK_RE = re.compile(  # ASCII: Discord's ids are digits and its tokens [A-Za-z0-9_-]
+    r"https://(?:(?:canary|ptb)\.)?discord(?:app)?\.com/api(?:/v\d+)?/webhooks/(\d+)/([\w-]+)/?", re.ASCII)
 
 
 class ConfigError(Exception):
@@ -89,11 +104,16 @@ class HttpError(Exception):
 # --- HTTP ---------------------------------------------------------------------------------------
 
 def http(method: str, url: str, *, headers: dict | None = None, form: dict | None = None,
-         json_body: dict | None = None, text: bool = False):
-    """Send a request and return the decoded JSON (or the text). Waits out short 429s."""
+         json_body: dict | None = None, files: list[tuple[str, bytes]] | None = None, text: bool = False):
+    """Send a request and return the decoded JSON (or the text). Waits out short 429s.
+
+    With files (name, bytes), json_body and the files go as one multipart upload, the way Discord takes them.
+    """
     headers = {"User-Agent": USER_AGENT, **(headers or {})}
     data = None
-    if json_body is not None:
+    if files:
+        data, headers["Content-Type"] = _multipart(json_body or {}, files)
+    elif json_body is not None:
         data = json.dumps(json_body).encode()
         headers["Content-Type"] = "application/json"
     elif form is not None:
@@ -118,8 +138,23 @@ def http(method: str, url: str, *, headers: dict | None = None, form: dict | Non
                 continue
             raise HttpError(e.code, body, _redact(url)) from None
         except (HTTPException, ConnectionError, ssl.SSLError) as e:  # dropped or cut off: an outage, like a timeout
-            raise urllib.error.URLError(f"{type(e).__name__}: {e}") from None
+            raise urllib.error.URLError(_redact(f"{type(e).__name__}: {e}")) from None  # InvalidURL repeats the path
     raise AssertionError("unreachable")
+
+
+def _multipart(payload: dict, files: list[tuple[str, bytes]]) -> tuple[bytes, str]:
+    """A multipart/form-data body: the JSON as payload_json, then each file as files[n]."""
+    body = json.dumps(payload).encode()
+    boundary = secrets.token_hex(16)
+    while any(boundary.encode() in part for part in [body, *(data for _, data in files)]):
+        boundary = secrets.token_hex(16)  # never seen in practice, but the boundary must not occur inside a part
+    parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="payload_json"\r\n'
+             f"Content-Type: application/json\r\n\r\n".encode(), body, b"\r\n"]
+    for number, (name, data) in enumerate(files):  # names are made here ("cover.jpg"), never taken from TikTok
+        parts += [f'--{boundary}\r\nContent-Disposition: form-data; name="files[{number}]"; filename="{name}"\r\n'
+                  f"Content-Type: {IMAGE_TYPES[name.rsplit('.', 1)[-1]]}\r\n\r\n".encode(), data, b"\r\n"]
+    parts.append(f"--{boundary}--\r\n".encode())
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
 
 
 def _retry_after(error: urllib.error.HTTPError, body: str) -> float | None:
@@ -134,8 +169,8 @@ def _retry_after(error: urllib.error.HTTPError, body: str) -> float | None:
 
 
 def _redact(url: str) -> str:
-    """Never print a webhook token: Actions logs of public repositories are public."""
-    return re.sub(r"(/webhooks/\d+/)[^/?]+", r"\1***", url)
+    """Never print a webhook's token, nor its id: Actions logs of public repositories are public."""
+    return re.sub(r"/webhooks/\d+/[^/?]+", "/webhooks/***/***", url)
 
 
 # --- Twitch, TikTok and Discord -----------------------------------------------------------------
@@ -205,6 +240,12 @@ def tiktok_embed_videos(handle: str) -> list[dict]:
         raise TikTokError(f"TikTok's embed data changed or reports an error ({type(e).__name__}: {e})") from None
     if page.get("isError") or str(owner).lower() != handle.lower() or not isinstance(items, list):
         raise TikTokError("TikTok's embed page reports an error, another account or no video list")
+    author = {}  # the creator's display name and profile picture, shown on each post
+    nickname = re.sub("[\u202a-\u202e\u2066-\u2069]", "", str(page["userInfo"].get("nickname") or ""))
+    if nickname := " ".join(nickname.split()):  # no direction overrides: they could turn the heading around
+        author["nickname"] = nickname
+    if avatar := str(page["userInfo"].get("avatarThumbUrl") or ""):
+        author["avatar"] = avatar
     videos, listed = [], set()
     for item in items:
         video_id = str(item.get("id", "")) if isinstance(item, dict) else ""
@@ -219,7 +260,7 @@ def tiktok_embed_videos(handle: str) -> list[dict]:
             video["cover"] = str(cover)
         if isinstance(item.get("playCount"), int):
             video["stats"] = {"views": item["playCount"]}
-        videos.append(video)
+        videos.append({**video, **author})
     return sorted(videos, key=lambda video: int(video["id"]), reverse=True)
 
 
@@ -244,6 +285,88 @@ def tiktok_profile(handle: str) -> dict:
     }
 
 
+def _tiktok_image_url(url: str) -> bool:
+    parts = urllib.parse.urlsplit(url)
+    host = (parts.hostname or "").lower()
+    return parts.scheme == "https" and any(host == domain or host.endswith("." + domain) for domain in IMAGE_HOSTS)
+
+
+class _TikTokImagesOnly(urllib.request.HTTPRedirectHandler):
+    """A redirect is only followed to another of TikTok's image servers."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _tiktok_image_url(newurl):
+            return None  # the redirect itself then counts as the answer: an error
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_IMAGE_OPENER = urllib.request.build_opener(_TikTokImagesOnly)
+
+
+def on_github_runner() -> bool:
+    """Whether this runs on one of GitHub's own runners (load_dotenv never takes these from a .env)."""
+    return os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+
+
+def fetch_image(url: str) -> tuple[bytes, str]:
+    """Download a cover or profile picture: (the bytes, a file extension). Raises ValueError with the reason.
+
+    Only on GitHub's runner: a run on a PC links the pictures instead. Only https links to TikTok's image
+    servers are followed, the whole download gets IMAGE_TIMEOUT seconds, at most MAX_IMAGE_BYTES are read,
+    and only complete JPEG, PNG, WebP and GIF files are taken. The image stays in memory, nothing is
+    written to disk.
+    """
+    if not on_github_runner():
+        raise ValueError("pictures are only downloaded on GitHub's runner")
+    if not _tiktok_image_url(url):
+        raise ValueError("it isn't on TikTok's image servers")
+    answer: dict = {}
+    # A socket timeout limits each step, not name lookups, redirects or a server sending a byte at a time.
+    # So the download runs on its own, and is given up after IMAGE_TIMEOUT whatever it is doing.
+    worker = threading.Thread(target=_download_image, args=(url, answer), daemon=True)
+    worker.start()
+    worker.join(IMAGE_TIMEOUT)
+    if worker.is_alive():
+        raise ValueError("it took too long")
+    if "error" in answer:
+        raise ValueError(answer["error"])
+    data = answer["data"]
+    if data.startswith(b"\xff\xd8\xff"):
+        return data, "jpg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return data, "png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return data, "webp"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return data, "gif"
+    raise ValueError("it isn't a JPEG, PNG, WebP or GIF image")
+
+
+def _download_image(url: str, answer: dict) -> None:
+    """fetch_image's download: puts the bytes in answer["data"], or the reason it failed in answer["error"]."""
+    request = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA,
+                                                   "Accept": "image/webp,image/png,image/jpeg,image/gif"})
+    try:
+        with _IMAGE_OPENER.open(request, timeout=IMAGE_TIMEOUT) as response:
+            data = response.read(MAX_IMAGE_BYTES + 1)
+            # What Content-Length announced and never came: a connection that ended early isn't an error
+            # to http.client, and a half picture would stay on the post for good.
+            missing = getattr(response, "length", None)
+    except urllib.error.HTTPError as e:
+        e.close()
+        answer["error"] = f"HTTP {e.code}"
+        return
+    except Exception as e:  # noqa: BLE001 - timeouts, dropped connections, odd links: only the reason matters
+        answer["error"] = type(e).__name__
+        return
+    if len(data) > MAX_IMAGE_BYTES:
+        answer["error"] = "it is too big"
+    elif missing:
+        answer["error"] = "it was cut off"
+    else:
+        answer["data"] = data
+
+
 class Webhook:
     def __init__(self, url: str, secret_name: str = "DISCORD_WEBHOOK_URL") -> None:
         url = _clean_webhook_url(url)
@@ -254,11 +377,15 @@ class Webhook:
         self.secret_name = secret_name
         self.base = f"{DISCORD_API}/webhooks/{match[1]}/{match[2]}"
 
-    def send(self, payload: dict) -> str:
-        return http("POST", f"{self.base}?wait=true&with_components=true", json_body=payload)["id"]
+    def post(self, payload: dict, files: list[tuple[str, bytes]] | None = None) -> dict:
+        """Post a message (with files, if any) and return it as Discord saved it."""
+        return http("POST", f"{self.base}?wait=true&with_components=true", json_body=payload, files=files)
 
-    def edit(self, message_id: str, payload: dict) -> None:
-        http("PATCH", f"{self.base}/messages/{message_id}?with_components=true", json_body=payload)
+    def send(self, payload: dict) -> str:
+        return self.post(payload)["id"]
+
+    def edit(self, message_id: str, payload: dict) -> dict:
+        return http("PATCH", f"{self.base}/messages/{message_id}?with_components=true", json_body=payload)
 
 
 def _clean_webhook_url(raw: str) -> str:
@@ -412,6 +539,23 @@ def escape(text: str) -> str:
     return re.sub(r"([\\*_~`|>\[\]])", r"\\\1", text)
 
 
+def escape_text(text: str) -> str:
+    """escape() for a card's text, where a line can also become a heading, subtext or a list, <@...> a
+    mention and @everyone a highlighted (if silent) one.
+
+    Every character that could format is escaped, links included: a link Discord makes of the text shows
+    its own address, and the "\\>" ending every <...> keeps mentions from forming even where a link's end
+    takes in the backslash of a "\\<". Discord reads a lone \\r as a new line and deletes form feeds before
+    anything else, so the text is checked the same way.
+    """
+    text = re.sub(r"\r\n?", "\n", text).replace("\f", "")
+    # no \b: Discord's mention rule has none, so "@heretic" would be an @here pill followed by "tic"
+    text = re.sub(r"@(?=everyone|here)", r"\\@", escape(text).replace("<", "\\<"))
+    indent = r"(?:[^\S\n]|\ufeff)*"  # spaces before a heading or list, on the same line (Discord's \s has U+FEFF)
+    text = re.sub(rf"(?m)^({indent})(?=-?#{{1,3}}[\s\ufeff]|[-+][\s\ufeff])", r"\1\\", text)
+    return re.sub(rf"(?m)^({indent}\d+)\.(?=[\s\ufeff])", r"\1\\.", text)  # "1. " starts a numbered list
+
+
 def _cut(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
@@ -508,9 +652,10 @@ def tiktok_video_message(config: TikTokConfig, account: str, video: dict) -> dic
 
 def tiktok_video_embed(account: str, video: dict) -> dict:
     embed = {"title": _cut(f"{account} uploaded a new TikTok!", 256), "color": TIKTOK_RED}
-    caption = (video.get("caption") or "").strip()
-    if caption:
-        embed["description"] = _cut(escape(caption), 4096)
+    # Escaped like a card's caption: an embed's description draws headings, lists and @everyone pills too. 2048
+    # characters stay within Discord's 4096 once escaped, as escaping adds at most one backslash per character.
+    if caption := _card_caption(video.get("caption"), 2048):
+        embed["description"] = caption
     if video.get("cover"):
         embed["image"] = {"url": video["cover"]}  # full width under the caption, not the small corner thumbnail
     stats = video.get("stats") or {}
@@ -524,11 +669,107 @@ def tiktok_video_embed(account: str, video: dict) -> dict:
 
 
 def compact(number: int) -> str:
-    """1234 -> 1.2K, 1500000 -> 1.5M"""
-    for size, suffix in ((1_000_000_000, "B"), (1_000_000, "M"), (1_000, "K")):
-        if number >= size:
-            return f"{number / size:.1f}".rstrip("0").rstrip(".") + suffix
-    return str(number)
+    """1234 -> 1.2K, 1500000 -> 1.5M, 999999 -> 1M"""
+    if number < 1000:
+        return str(number)
+    for size, suffix in ((1_000, "K"), (1_000_000, "M"), (1_000_000_000, "B")):
+        value = round(number / size, 1)
+        if value < 1000 or suffix == "B":  # 999,999 rounds to 1000.0K: that is 1M
+            return f"{value:.1f}".rstrip("0").rstrip(".") + suffix
+    raise AssertionError("unreachable")
+
+
+def tiktok_card(config: TikTokConfig, account: str, video: dict, cover: str = "", avatar: str = "") -> dict:
+    """A new video as a card (Discord's Components V2): who posted it with their profile picture, the
+    caption, the cover as large as Discord shows images, the counts, how long ago it was uploaded and a
+    button. cover and avatar are links or attachment://<file> for uploaded copies; "" leaves them out.
+    """
+    name = _cut(video.get("nickname") or account, 64)  # the TikTok display name; the account is written under it
+    title = escape_text(f"{name} uploaded a new TikTok!").replace("://", ":\\/\\/")  # a name never becomes a link
+    profile = TIKTOK_PROFILE_URL.format(account.lower())
+    # Discord shows a backslash inside a link's [text] as it is. A TikTok account ([A-Za-z0-9_.]) can only
+    # format there with two "_" or more (italics, underline): those are written out, escaped, without the link.
+    # And Discord draws no link at all whose text starts like @here or @everyone, whatever the case of its
+    # letters, so for those accounts the "@" goes in front of the link.
+    if account.count("_") >= 2:
+        who = "\\@" + escape(account)  # never an @here or @everyone, not even a silent one
+    elif re.match(r"(?i)here|everyone", account):
+        who = f"@[{account}]({profile})"
+    else:
+        who = f"[@{account}]({profile})"
+    texts = [{"type": 10, "content": f"## {title}\n-# {who}"}]
+    if caption := _card_caption(video.get("caption")):
+        texts.append({"type": 10, "content": caption})
+    parts = texts
+    if avatar:
+        parts = [{"type": 9, "components": texts,
+                  "accessory": {"type": 11, "media": {"url": avatar}, "description": f"{name}'s profile picture"}}]
+    if cover:
+        parts.append({"type": 12, "items": [{"media": {"url": cover}, "description": f"Cover of {name}'s new TikTok"}]})
+    if footer := _card_footer(video):
+        parts.append({"type": 10, "content": footer})
+    parts.append({"type": 1, "components": [
+        {"type": 2, "style": 5, "label": "View on TikTok", "url": video.get("url") or profile}]})
+    components = [{"type": 17, "accent_color": TIKTOK_RED, "components": parts}]
+    if config.ping:  # a card has no message text, so the ping goes on top of it
+        components.insert(0, {"type": 10, "content": ping_text(config.ping)})
+    payload = {"flags": CARD_FLAG, "components": components, "allowed_mentions": allowed_mentions(config.ping)}
+    if config.name:
+        payload["username"] = config.name
+    if config.avatar_url:
+        payload["avatar_url"] = config.avatar_url
+    return payload
+
+
+def tiktok_card_update(config: TikTokConfig, account: str, video: dict, post: dict) -> dict:
+    """The card of a posted video with fresh counts. Uploaded pictures are kept: Discord removes the files an
+    edit doesn't list. The others get a fresh link (TikTok's links expire after about two days)."""
+    media = {kind: video.get(kind) or "" for kind in ("cover", "avatar")}
+    files = post.get("files") or {}
+    for filename in files:
+        media[filename.split(".", 1)[0]] = f"attachment://{filename}"
+    payload = tiktok_card(replace(config, name="", avatar_url=""), account, video, **media)  # an edit can't rename
+    payload["allowed_mentions"] = {"parse": []}  # an update never notifies anyone
+    if files:  # attachment://<file> on an edit is found by the filename listed here, next to the id
+        payload["attachments"] = [{"id": file_id, "filename": filename} for filename, file_id in files.items()]
+    return payload
+
+
+def _card_caption(caption: object, limit: int = CAPTION_LIMIT) -> str:
+    """The caption, shortened at a word to limit characters, with no runs of empty lines, escaped."""
+    text = re.sub(r"\n\s*\n", "\n\n", re.sub(r"\r\n?", "\n", str(caption or "")).strip())
+    if len(text) > limit:
+        cut = text[:limit - 1]
+        space = max(cut.rfind(" "), cut.rfind("\n"))
+        end = space if space > limit // 2 else _whole_characters(text, limit - 1)
+        text = text[:end].rstrip() + "…"
+    return escape_text(text)
+
+
+def _whole_characters(text: str, end: int) -> int:
+    """end, moved back so that text[:end] doesn't split an emoji, a flag or a letter from its accent."""
+    def attached(i: int) -> bool:  # text[i] belongs to the character before it
+        c = text[i]
+        return (text[i - 1] == "\u200d" or c == "\u200d" or unicodedata.category(c).startswith("M")
+                or "\U0001f3fb" <= c <= "\U0001f3ff" or "\U000e0020" <= c <= "\U000e007f")  # skin tones, tags
+    while 0 < end < len(text) and attached(end):
+        end -= 1
+    flags = 0  # a flag is a pair of regional indicator letters
+    while flags < end and "\U0001f1e6" <= text[end - 1 - flags] <= "\U0001f1ff":
+        flags += 1
+    return end - flags % 2
+
+
+def _card_footer(video: dict) -> str:
+    """"▶️ 236 views · 5 minutes ago": Discord keeps the time current, in each reader's own language."""
+    stats, bits = video.get("stats") or {}, []
+    if "likes" in stats or "comments" in stats:  # from TikTok's official API
+        bits.append(f"❤️ {compact(stats.get('likes', 0))} · 💬 {compact(stats.get('comments', 0))}")
+    if stats.get("views"):  # no views rather than a misleading 0
+        bits.append(f"▶️ {compact(stats['views'])} view{'' if stats['views'] == 1 else 's'}")
+    if video.get("created"):  # the time alone: Discord writes it in each reader's language, unlike a word around it
+        bits.append(f"<t:{int(video['created'])}:R>")
+    return "-# " + " · ".join(bits) if bits else ""
 
 
 def _tiktok_payload(config: TikTokConfig, embed: dict, link: str) -> dict:
@@ -687,13 +928,106 @@ def tiktok_videos(api: str, handle: str) -> list[dict] | None:
     return body.get("videos") or []
 
 
+def post_tiktok_video(config: TikTokConfig, webhook: Webhook, account: str, video: dict, *,
+                      download: bool = True) -> dict:
+    """Post a new video. Returns what updating its counts later needs: the message id, and for a card
+    its layout and the ids of the uploaded files. "follow": False means it must not be updated.
+
+    The card goes out with copies of the cover and profile picture uploaded to Discord (TikTok's links
+    expire after about two days, an uploaded file doesn't). If Discord refuses that, the card is sent
+    with links instead, and if it refuses the card too, the post is a plain embed. A refusal (400, 413,
+    415) means nothing was posted, so trying again is safe; any other error is raised as before.
+    Without download (no time left), the pictures are linked.
+    """
+    files, media = [], {"cover": video.get("cover") or "", "avatar": video.get("avatar") or ""}
+    if not download and any(media.values()):
+        warn(f"TikTok @{account}: no time left to download the pictures, so they are linked instead")
+    for kind, what in (("cover", "cover"), ("avatar", "profile picture")):
+        if not media[kind] or not download:
+            continue
+        try:
+            data, extension = fetch_image(media[kind])
+        except ValueError as e:
+            warn(f"TikTok @{account}: couldn't download the {what} ({e}), so it is linked instead")
+            continue
+        files.append((f"{kind}.{extension}", data))
+    tries = []
+    if files:
+        card = tiktok_card(config, account, video,
+                           **{**media, **{name.split(".", 1)[0]: f"attachment://{name}" for name, _ in files}})
+        card["attachments"] = [{"id": number, "filename": name} for number, (name, _) in enumerate(files)]
+        tries.append(("card", card, files))
+    tries.append(("card", tiktok_card(config, account, video, **media), None))
+    tries.append(("embed", tiktok_video_message(config, account, video), None))
+    for number, (layout, payload, upload) in enumerate(tries):
+        try:
+            message = webhook.post(payload, upload)
+        except HttpError as e:
+            if e.status not in (400, 413, 415) or number == len(tries) - 1:
+                raise
+            warn(f"TikTok @{account}: Discord refused the {'uploaded pictures' if upload else 'card'} ({e}); "
+                 f"posting {'with links' if upload else 'a plain embed'} instead")
+            continue
+        posted = {"message_id": str(message["id"])}
+        if layout == "card":
+            posted["layout"] = "card"
+        if upload:
+            names = [name for name, _ in upload]
+            try:  # the post is out: nothing from here on may fail, or the next check would post it again
+                posted["files"] = _attachment_ids(message, names)
+            except Exception:  # noqa: BLE001
+                posted["files"] = {}
+            if lost := [name for name in names if name not in posted["files"]]:
+                warn(f"TikTok @{account}: Discord's answer doesn't show where {', '.join(lost)} went, so this "
+                     "post's counts won't be updated (an update would remove the pictures)")
+                posted["follow"] = False
+        return posted
+    raise AssertionError("unreachable")
+
+
+def _shown_files(message: dict, filenames: list[str]) -> dict[str, str]:
+    """The uploaded files a card as Discord returned it shows, by file name, with Discord's ids for them."""
+    ids = {}
+    for media in _media_items(message.get("components") or []):
+        url = str(media.get("url") or "")  # attachment://<file>, or Discord's link to it, ending in the file name
+        filename = url.removeprefix("attachment://").split("?", 1)[0].split("#", 1)[0].rsplit("/", 1)[-1]
+        if filename in filenames and media.get("attachment_id"):
+            ids[filename] = str(media["attachment_id"])
+    return ids
+
+
+def _attachment_ids(message: dict, filenames: list[str]) -> dict[str, str]:
+    """Discord's ids of the uploaded files, by file name: an update must list them to keep them."""
+    ids = _shown_files(message, filenames)
+    for attachment in message.get("attachments") or []:
+        if isinstance(attachment, dict) and attachment.get("filename") in filenames and attachment.get("id"):
+            ids.setdefault(attachment["filename"], str(attachment["id"]))
+    return {filename: ids[filename] for filename in filenames if filename in ids}  # in the order they were uploaded
+
+
+def _media_items(components: list) -> list[dict]:
+    """Every picture in a card as Discord returns it (thumbnails and gallery items, however deeply nested)."""
+    found = []
+    for component in components:
+        if not isinstance(component, dict):
+            continue
+        if isinstance(component.get("media"), dict):
+            found.append(component["media"])
+        for item in component.get("items") or []:
+            if isinstance(item, dict) and isinstance(item.get("media"), dict):
+                found.append(item["media"])
+        found += _media_items([component.get("accessory")] + list(component.get("components") or []))
+    return found
+
+
 def announce_videos(config: TikTokConfig, entry: dict, account: str, videos: list[dict], webhook: Webhook,
-                    details=None, now: datetime | None = None) -> list[str]:
+                    details=None, now: datetime | None = None, deadline: float | None = None) -> list[str]:
     """Post the videos that weren't there last time. The first look only remembers what is there.
 
     details(video) fills in what the list lacks; it returns None for a video that turns out to
     belong to another account. With now, a video older than MAX_NEW_AGE is never new (a pinned old
     one, say), and posts with counts are remembered so refresh_tiktok_stats can update them later.
+    Past deadline (time.monotonic()), the pictures are linked instead of downloaded.
     """
     entry.pop("video_count", None)  # if this source goes away, counting starts fresh instead of re-announcing
     counting_since = entry.pop("counting_since", None)
@@ -740,8 +1074,9 @@ def announce_videos(config: TikTokConfig, entry: dict, account: str, videos: lis
             oldest_chosen = min(video.get("created") or 0 for video in chosen)
             unsettled -= {video["id"] for video in new if (video.get("created") or 0) < oldest_chosen}
         for video in reversed(chosen):  # oldest first, so the channel reads in upload order
+            download = deadline is None or time.monotonic() < deadline
             try:
-                message_id = webhook.send(tiktok_video_message(config, account, video))
+                posted = post_tiktok_video(config, webhook, account, video, download=download)
             except HttpError as e:
                 _raise_if_webhook_gone(e, webhook)
                 warn(f"TikTok @{account}: {e} (trying again later)")
@@ -751,9 +1086,9 @@ def announce_videos(config: TikTokConfig, entry: dict, account: str, videos: lis
                 continue
             unsettled.discard(video["id"])  # remembered at once, even if something fails after this
             changes.append(f"{account} uploaded a new TikTok")
-            if now is not None and video.get("stats"):
-                entry.setdefault("posted", []).append({"id": video["id"], "message_id": message_id,
-                                                       "posted_at": iso(now), "stats": video["stats"], "refreshes": 0})
+            if now is not None and video.get("stats") and posted.pop("follow", True):
+                entry.setdefault("posted", []).append(
+                    {"id": video["id"], "posted_at": iso(now), "stats": video["stats"], "refreshes": 0, **posted})
     finally:
         updated = ([i for i in ids if i not in unsettled] + [i for i in seen if i not in ids])[:SEEN_KEEP]
         if set(updated) != set(seen):  # the same ids in another order (an older copy of the list) aren't worth a commit
@@ -761,9 +1096,9 @@ def announce_videos(config: TikTokConfig, entry: dict, account: str, videos: lis
     return changes
 
 
-def refresh_tiktok_stats(entry: dict, account: str, videos: list[dict], webhook: Webhook, now: datetime,
-                         details) -> None:
-    """Update the counts (and the expiring cover link) of recent posts 1, 3, 6 and 24 hours after posting."""
+def refresh_tiktok_stats(config: TikTokConfig, entry: dict, account: str, videos: list[dict], webhook: Webhook,
+                         now: datetime, details) -> None:
+    """Update the counts (and expiring picture links) of recent posts 1, 3, 6 and 24 hours after posting."""
     listed = {video["id"]: video for video in videos}
     following = []
     for post in entry.get("posted", []):
@@ -785,13 +1120,22 @@ def refresh_tiktok_stats(entry: dict, account: str, videos: list[dict], webhook:
                 continue
             if not described:
                 continue
+            if post.get("layout") == "card":
+                update = tiktok_card_update(config, account, described, post)
+            else:  # posted as an embed (before cards, or Discord refused the card)
+                update = {"embeds": [tiktok_video_embed(account, described)]}
             try:
-                webhook.edit(post["message_id"], {"embeds": [tiktok_video_embed(account, described)]})
+                webhook.edit(post["message_id"], update)
             except HttpError as e:
                 if e.discord_code == UNKNOWN_MESSAGE:
                     following.pop()  # someone deleted the post
                     continue
                 _raise_if_webhook_gone(e, webhook)
+                if e.status == 400:  # Discord refuses this update and would refuse it again: leave the post as it is
+                    following.pop()
+                    warn(f"TikTok @{account}: Discord refused to update the counts of video {post['id']} ({e}); "
+                         "leaving that post as it is")
+                    continue
                 warn(f"TikTok @{account}: couldn't refresh the counts ({e}); trying again later")
                 continue
             except (urllib.error.URLError, TimeoutError) as e:  # Discord didn't answer: not worth failing the run
@@ -810,9 +1154,10 @@ def check_tiktok(config: TikTokConfig, state: dict, webhook: Webhook, now: datet
                  list_videos=tiktok_embed_videos, details=None) -> list[str]:
     """Announce new TikTok posts. Accounts are looked at about every TIKTOK_EVERY minutes.
 
-    New videos come from TikTok's creator-profile embed, so each post shows the caption, cover,
-    views, upload time and a direct link. Accounts connected to TikTok's official API (optional,
-    through the panel Worker) use that instead. If neither works, the video count on the public
+    New videos come from TikTok's creator-profile embed, so each post is a card with the creator's
+    name and picture, the caption, the cover, views, upload time and a direct link. Accounts
+    connected to TikTok's official API (optional, through the panel Worker) use that instead.
+    If neither works, the video count on the public
     profile page still tells that something new was uploaded, and after ALARM_AFTER of nothing but
     that, one run fails so that GitHub emails the owner.
     """
@@ -846,7 +1191,8 @@ def check_tiktok(config: TikTokConfig, state: dict, webhook: Webhook, now: datet
                 warn(f"TikTok @{handle}: the official API isn't answering ({e}); counting videos instead")
                 videos = None
             if videos is not None:
-                changes += announce_videos(config, entries.setdefault(handle, {}), account, videos, webhook)
+                changes += announce_videos(config, entries.setdefault(handle, {}), account, videos, webhook,
+                                           deadline=started + TIKTOK_BUDGET)
                 continue
         try:
             listed = list_videos(handle)
@@ -865,8 +1211,9 @@ def check_tiktok(config: TikTokConfig, state: dict, webhook: Webhook, now: datet
             describe = (lambda video, handle=handle: details(handle, video)) if details else None
             entry = entries.setdefault(handle, {})
             try:
-                refresh_tiktok_stats(entry, account, listed, webhook, now, describe or (lambda video: video))
-                changes += announce_videos(config, entry, account, listed, webhook, details=describe, now=now)
+                refresh_tiktok_stats(config, entry, account, listed, webhook, now, describe or (lambda video: video))
+                changes += announce_videos(config, entry, account, listed, webhook, details=describe, now=now,
+                                           deadline=started + TIKTOK_BUDGET)  # downloads only within the budget
             except ConfigError:
                 raise
             except Exception as e:  # noqa: BLE001 - one odd video must not cost the other accounts their check
@@ -936,15 +1283,24 @@ def warn(message: str) -> None:
     print(f"::warning::{message}")
 
 
+def read_dotenv(path: Path) -> list[tuple[str, str]]:
+    """Local runs: the KEY=value lines of .env, in order."""
+    pairs = []
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                key, value = line.split("=", 1)
+                # Only GitHub sets these: a .env can't make a PC pass for its runner. Windows reads names in any case.
+                if not key.strip().upper().startswith(("GITHUB_", "RUNNER_")):
+                    pairs.append((key.strip(), value.strip()))
+    return pairs
+
+
 def load_dotenv(path: Path) -> None:
-    """Local test runs: read KEY=value lines from .env. Real environment variables win."""
-    if not path.exists():
-        return
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if line and not line.startswith("#") and "=" in line:
-            key, value = line.split("=", 1)
-            os.environ.setdefault(key.strip(), value.strip())
+    """Local runs: the variables in .env. Real environment variables win."""
+    for key, value in read_dotenv(path):
+        os.environ.setdefault(key, value)
 
 
 def webhook_fingerprint(secret_name: str) -> str | None:
@@ -1069,6 +1425,9 @@ def main() -> int:
 
 def say(text: str, voice: str) -> int:
     """Post a plain message through one of the webhooks (the "Say something" workflow)."""
+    if not text.strip():
+        print("::error::The text is empty, so nothing was posted")
+        return 1
     load_dotenv(ROOT / ".env")
     try:
         config = load_config()
@@ -1094,40 +1453,75 @@ def say(text: str, voice: str) -> int:
     return 0
 
 
-def send_test(twitch_name: str, tiktok_name: str, wait: float = 60) -> int:
-    """The "Test notifications" workflow: real-looking posts through both webhooks, never pinging anyone.
+def send_test(twitch_name: str, tiktok_name: str, wait: float = 60, channel: str = "") -> int:
+    """The "Test notifications" workflow: real-looking posts as Lil Kifu and Lil Nao, never pinging anyone.
 
     The Twitch one uses the streamer's real profile, last title and game, and turns into "ended"
     after `wait` seconds so nobody takes it for a stream that is on right now. The TikTok one is
-    the account's latest upload. Nothing is saved, so the real checks are not affected.
+    the account's latest upload, posted the way real ones are and then updated once, the way view
+    counts are, to check that its pictures stay. Nothing is saved, so the real checks are not affected.
+
+    Both go to the private test channel (DISCORD_TEST_WEBHOOK_URL) unless channel is REAL_CHANNELS. If
+    that channel can't be used, nothing is posted: never the real channels instead.
     """
+    if not twitch_name.strip() and not tiktok_name.strip():  # before anything is even looked up
+        print("::error::Enter a Twitch streamer, a TikTok account or both, so nothing was posted")
+        return 1
     load_dotenv(ROOT / ".env")
+    real = channel.strip() == REAL_CHANNELS
     try:
         config = load_config()
+        if not real:
+            _check_test_channel()
     except ConfigError as e:
         print(f"::error::{e}")
         return 1
+    print("Posting in the real channels" if real else f"Posting in the private test channel ({TEST_WEBHOOK})")
     exit_code = 0
     if twitch_name.strip():
         try:
-            exit_code |= _test_twitch(config, twitch_name, wait)
+            exit_code |= _test_twitch(config, twitch_name, wait, "DISCORD_WEBHOOK_URL" if real else TEST_WEBHOOK)
         except (ConfigError, HttpError, urllib.error.URLError, TimeoutError) as e:
             print(f"::error::Twitch test: {e}")
             exit_code = 1
     if tiktok_name.strip():
         try:
-            exit_code |= _test_tiktok(config, tiktok_name)
+            exit_code |= _test_tiktok(config, tiktok_name, "DISCORD_TIKTOK_WEBHOOK_URL" if real else TEST_WEBHOOK)
         except (ConfigError, HttpError, TikTokError, urllib.error.URLError, TimeoutError, ValueError) as e:
             print(f"::error::TikTok test: {e}")
             exit_code = 1
     return exit_code
 
 
-def _test_twitch(config: Config, name: str, wait: float) -> int:
+def _check_test_channel() -> None:
+    """Raises ConfigError unless DISCORD_TEST_WEBHOOK_URL is set and posts in a channel where neither Lil Kifu nor
+    Lil Nao posts: the test channel is chosen so that nobody else sees the test posts."""
+    channels = {}
+    for secret in (TEST_WEBHOOK, "DISCORD_WEBHOOK_URL", "DISCORD_TIKTOK_WEBHOOK_URL"):
+        url = os.environ.get(secret, "").strip()
+        if not url:
+            if secret == TEST_WEBHOOK:
+                raise ConfigError(f"{TEST_WEBHOOK} is not set, so nothing was posted. Add the webhook of a private "
+                                  "channel as that secret (Settings > Secrets and variables > Actions), or choose "
+                                  f"'{REAL_CHANNELS}'")
+            continue
+        try:  # a webhook's own link is enough to read which channel it posts in
+            channels[secret] = str(http("GET", Webhook(url, secret).base).get("channel_id") or "")
+        # ValueError: an answer that isn't JSON, or isn't even UTF-8; AttributeError: JSON, but not an object
+        except (HttpError, urllib.error.URLError, TimeoutError, ValueError, AttributeError) as e:
+            raise ConfigError(f"Couldn't check which channel {secret} posts in ({e}), so nothing was posted") from None
+        if not channels[secret]:
+            raise ConfigError(f"Discord didn't say which channel {secret} posts in, so nothing was posted")
+    if channels[TEST_WEBHOOK] in [channels[secret] for secret in channels if secret != TEST_WEBHOOK]:
+        raise ConfigError(f"{TEST_WEBHOOK} posts in the same channel as Lil Kifu or Lil Nao, so nothing was "
+                          "posted. Use the webhook of a private channel")
+
+
+def _test_twitch(config: Config, name: str, wait: float, secret: str) -> int:
     login = parse_login(name)
     if not login:
         raise ConfigError(f"{name!r} is not a Twitch username")
-    webhook = Webhook(required_env("DISCORD_WEBHOOK_URL"))
+    webhook = Webhook(required_env(secret), secret)
     twitch = Twitch(required_env("TWITCH_CLIENT_ID"), required_env("TWITCH_CLIENT_SECRET"))
     try:
         user = twitch.users([login]).get(login)
@@ -1186,24 +1580,76 @@ def _image_ok(url: str) -> bool:
         return False
 
 
-def _test_tiktok(config: Config, name: str) -> int:
+def _test_tiktok(config: Config, name: str, secret: str) -> int:
     handle = parse_tiktok(name)
     if not handle:
         raise ConfigError(f"{name!r} is not a TikTok username")
     label = next((account for account in config.tiktok.accounts if account.lower() == handle.lower()), handle)
-    webhook = Webhook(required_env("DISCORD_TIKTOK_WEBHOOK_URL"), "DISCORD_TIKTOK_WEBHOOK_URL")
+    webhook = Webhook(required_env(secret), secret)
     videos = tiktok_embed_videos(handle.lower())
     if not videos:
         print(f"::error::Couldn't find a video of @{handle} to post")
         return 1
-    webhook.send(tiktok_video_message(replace(config.tiktok, ping=""), label, videos[0]))  # the newest
-    print(f"Lil Nao: posted the latest TikTok of @{handle} as a test")
-    return 0
+    tiktok, newest = replace(config.tiktok, ping=""), videos[0]
+    posted = post_tiktok_video(tiktok, webhook, label, newest)  # exactly as a real post
+    if posted.get("layout") != "card":
+        print(f"::error::Lil Nao: Discord refused the card (the warnings above say why), so the test post of "
+              f"@{handle} is a plain embed")
+        return 1
+    if not on_github_runner():  # a PC links the pictures: uploading them is tried and checked on GitHub only
+        print(f"Lil Nao: posted the latest TikTok of @{handle} as a test, as a card with linked pictures. Pictures "
+              "are only uploaded on GitHub's runner, so run Actions > Test notifications to check the uploads")
+        return 0
+    files = posted.get("files") or {}
+    print(f"Lil Nao: posted the latest TikTok of @{handle} as a test, as a card"
+          + (f" with {', '.join(files)} uploaded" if files else ""))
+    if unlisted := [what for kind, what in (("cover", "cover"), ("avatar", "profile picture")) if not newest.get(kind)]:
+        warn(f"Lil Nao: TikTok listed no {' and no '.join(unlisted)} for this video, so uploading "
+             f"{'it' if len(unlisted) == 1 else 'them'} wasn't checked")
+    uploaded = {filename.split(".", 1)[0] for filename in files}
+    if missing := [what for kind, what in (("cover", "cover"), ("avatar", "profile picture"))
+                   if newest.get(kind) and kind not in uploaded]:
+        print(f"::error::Lil Nao: the {' and the '.join(missing)} didn't end up as uploaded files (the warnings "
+              "above say why), so posts would show TikTok's links, which stop working after about two days")
+        return 1
+    time.sleep(TEST_UPDATE_WAIT)  # then updated once, the way view counts are, to check that the pictures stay
+    message = webhook.edit(posted["message_id"], tiktok_card_update(tiktok, label, newest, posted)) or {}
+    shown = _shown_files(message, list(files))
+    for filename in files:
+        print(f"Lil Nao: after an update, {filename} {'still shows' if filename in shown else 'NO LONGER SHOWS'}")
+    return 0 if set(shown) == set(files) else 1
+
+
+TEST_NAMES = ("TEST_TWITCH", "TEST_TIKTOK", "TEST_CHANNEL")  # test.yml's form
+SAY_NAMES = ("SAY_TEXT", "SAY_AS")  # say.yml's form
+
+
+def cli(args: list[str]) -> int:
+    """`notify.py` is the real check. test.yml runs `notify.py --test` and say.yml `notify.py --say`, and their
+    variables say the same: such a run never reaches the real check, whatever its form holds. A blank form
+    stops with an error and posts nothing. On a PC the form's names may be in .env: --test and --say read them
+    there, and the real check refuses to run while .env holds any of them."""
+    env = os.environ
+    if args in (["--test"], ["--say"]):
+        load_dotenv(ROOT / ".env")
+    elif not args and (asked := {key.upper() for key, _ in read_dotenv(ROOT / ".env")} & {*TEST_NAMES, *SAY_NAMES}):
+        # only read here, not loaded: loaded, a leftover SAY_TEXT would turn every real check into that post
+        print(f"::error::.env holds {', '.join(sorted(asked))}, but notify.py alone is the real check, which posts "
+              "in the real channels, so nothing was posted. Run notify.py --test or notify.py --say instead")
+        return 2
+    if args == ["--test"] or not args and any(name in env for name in TEST_NAMES):
+        return send_test(env.get("TEST_TWITCH", ""), env.get("TEST_TIKTOK", ""), channel=env.get("TEST_CHANNEL", ""))
+    if args == ["--say"] or not args and any(name in env for name in SAY_NAMES):
+        voice = SAY_AS.get(env.get("SAY_AS", "").strip() or "Lil Nao (TikTok)")
+        if voice is None:  # a choice say.yml doesn't offer: never a guess at whose channel it goes to
+            print(f"::error::SAY_AS is none of {', '.join(SAY_AS)}, so nothing was posted")
+            return 2
+        return say(env.get("SAY_TEXT", "").strip(), voice)
+    if args:
+        print(f"::error::notify.py takes --test, --say or nothing, not {' '.join(args)!r}, so nothing was posted")
+        return 2
+    return main()
 
 
 if __name__ == "__main__":
-    if os.environ.get("TEST_TWITCH", "").strip() or os.environ.get("TEST_TIKTOK", "").strip():
-        sys.exit(send_test(os.environ.get("TEST_TWITCH", ""), os.environ.get("TEST_TIKTOK", "")))
-    if text := os.environ.get("SAY_TEXT", "").strip():
-        sys.exit(say(text, "twitch" if "twitch" in os.environ.get("SAY_AS", "").lower() else "tiktok"))
-    sys.exit(main())
+    sys.exit(cli(sys.argv[1:]))

@@ -8,7 +8,7 @@ checking and posts through Discord webhooks:
 
 | Lil Kifu, while live | Lil Kifu, after the stream | Lil Nao |
 |---|---|---|
-| **CarolinaWWM** is live on Twitch!<br>stream title, game, profile picture, live preview, `Watch Stream` button | **CarolinaWWM** was live. The stream has ended.<br>"Stream ended" with the time it ended | **BeagleMommy uploaded a new TikTok!**<br>the video's caption and cover, view count and upload time, `View on TikTok` button linking to the video |
+| **CarolinaWWM** is live on Twitch!<br>stream title, game, profile picture, live preview, `Watch Stream` button | **CarolinaWWM** was live. The stream has ended.<br>"Stream ended" with the time it ended | **BeagleMommy uploaded a new TikTok!**<br>a card with the creator's TikTok name and profile picture, the caption, a large cover, the view count and how long ago it was uploaded, `View on TikTok` button linking to the video |
 
 ## Admin commands in Discord
 
@@ -48,7 +48,8 @@ Edit [`config.toml`](config.toml) on GitHub (pencil icon) and commit. A check ru
 
 - `[twitch] streamers`: the Twitch usernames Lil Kifu watches.
 - `[tiktok] accounts`: the TikTok usernames Lil Nao watches. Write each one the way it should
-  appear in Discord, e.g. `"BeagleMommy"`.
+  appear in Discord, e.g. `"BeagleMommy"`. A post's heading shows the creator's TikTok name, with
+  the account written this way under it.
 
 Each section also sets who gets pinged (nobody by default), the name and avatar of the messages, and
 Twitch's Watch Stream button.
@@ -71,6 +72,22 @@ Twitch's Watch Stream button.
 4. **First run:** go to **Actions → Twitch notifications → Run workflow**. After that, it runs every
    5 minutes on its own.
 
+## Test posts
+
+**Actions → Test notifications → Run workflow** posts samples that look exactly like real posts, and
+pings nobody. Fill in a Twitch streamer, a TikTok account or both; with neither, nothing is posted.
+- For a Twitch streamer, a live notification. It turns into "ended" after a minute.
+- For a TikTok account, its latest upload. The card is updated once, the way view counts are. The
+  run fails unless the cover and the profile picture were uploaded and are still there after the
+  update. If TikTok lists no cover or no profile picture for that video, the run warns that it
+  couldn't check that one.
+
+By default the samples go to a private test channel. To set that up, create a webhook in a channel
+only you can see and add its URL as the secret `DISCORD_TEST_WEBHOOK_URL`. If that secret is missing,
+or its webhook posts in Lil Kifu's or Lil Nao's channel, nothing is posted. Choose *The real channels*
+to post through Lil Kifu's and Lil Nao's own webhooks instead. Nothing a test posts is saved, so the
+real checks never hear of it.
+
 ## How it works
 
 - **Twitch:** each run gets a Twitch app token, asks which streamers are live, updates Discord and
@@ -81,9 +98,16 @@ Twitch's Watch Stream button.
 - **TikTok:** about every 15 minutes Lil Nao reads each account's recent videos from TikTok's
   creator-profile embed, the card websites show when they embed a creator (up to three pinned posts
   and about the ten newest).
-  - A post shows the caption, the cover, the view count and the upload time, with a link to the
-    video. The view count is updated 1, 3, 6 and 24 hours after posting. TikTok's embeds don't
-    include likes and comments.
+  - A post is a card in Discord's newer message layout. It shows the creator's TikTok name and
+    profile picture, the caption (long ones are shortened), the cover as large as Discord shows
+    pictures, the view count and how long ago the video was uploaded, with a link to the video. The
+    view count is updated 1, 3, 6 and 24 hours after posting. TikTok's embeds don't include likes
+    and comments.
+  - The cover and the profile picture are uploaded with the post, because TikTok's links to them
+    stop working after about two days. GitHub's runner downloads them from TikTok's own image
+    servers only, keeps them in memory and uploads them to Discord; nothing else stores them. If a
+    download fails or takes too long, the card links that picture instead. If Discord refuses the
+    card, the post is a plain embed.
   - Only the account's own public videos count, and a video more than two days old is never
     announced as new (pinned posts are usually old ones). It posts at most 3 videos per check.
   - The embed's data isn't a documented API. If it can't be read, Lil Nao counts videos instead (see
@@ -129,5 +153,15 @@ Twitch's Watch Stream button.
 
 ## Local test run
 
-Put the secrets in a `.env` file next to `notify.py`, one `NAME=value` per line, and run
-`python notify.py`. Run the tests with `python -m pytest`; they need only pytest.
+For test posts from a PC, put the secrets in a `.env` file next to `notify.py`, one `NAME=value` per
+line. Add `DISCORD_TEST_WEBHOOK_URL` and `TEST_TWITCH`, `TEST_TIKTOK` or both, then run
+`python notify.py --test`. It posts the same samples as **Test notifications**, in the private test
+channel unless `.env` also has `TEST_CHANNEL=The real channels`, and saves nothing. A local run never
+downloads covers or profile pictures; its TikTok cards link them.
+
+`python notify.py` alone is the real check that GitHub runs, and it posts in the real channels. Don't
+run it on a PC with Lil Kifu's and Lil Nao's webhooks. The PC's `state.json` doesn't know what GitHub
+posted, and GitHub never hears what the PC posts, so posts would come twice. It refuses to run while
+`.env` has a `TEST_TWITCH`, `TEST_TIKTOK`, `TEST_CHANNEL`, `SAY_TEXT` or `SAY_AS` line.
+
+Run the tests with `python -m pytest`; they need only pytest and never download anything.
