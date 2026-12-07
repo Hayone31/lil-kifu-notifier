@@ -21,6 +21,8 @@ jobs:
     timeout-minutes: 2
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false  # nothing here pushes, so no token is left behind
 
       - name: Post the message
         run: python3 notify.py --say  # never the real check, even with a blank text

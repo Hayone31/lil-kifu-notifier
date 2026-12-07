@@ -26,6 +26,8 @@ jobs:
     timeout-minutes: 3
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false  # nothing here pushes, so no token is left behind
 
       - name: Post test notifications (nobody gets pinged)
         run: python3 notify.py --test  # never the real check, even with nothing filled in

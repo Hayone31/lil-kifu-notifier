@@ -142,7 +142,9 @@ real checks never hear of it.
   - TikTok can change its pages at any time. Until the code is adjusted, TikTok checks log warnings.
     Twitch keeps working either way.
 - `state.json` remembers open live messages and which TikTok videos were already seen. The workflow commits
-  it when something changes, so the commit history doubles as a log. Don't edit it by hand.
+  it when something changes, so the commit history doubles as a log. Don't edit it by hand. Only the
+  step that commits it gets a token that can write to the repository: the checkout keeps none, so the
+  check itself, which downloads TikTok's pictures, runs without one.
 - **Errors:**
   - When Twitch, TikTok or Discord is down, the run logs a warning and the next run tries again.
   - Wrong or missing secrets fail the run, and GitHub emails you about failed runs.

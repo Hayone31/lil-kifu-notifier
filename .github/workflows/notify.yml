@@ -30,6 +30,8 @@ jobs:
           # The newest state, not the commit that queued this run: a run that waited for the one
           # before it must see what that run already posted.
           ref: main
+          # No token left behind for the check, which downloads TikTok's pictures: only Save state gets one.
+          persist-credentials: false
 
       - name: Check Twitch and TikTok, update Discord
         id: notify
@@ -46,6 +48,11 @@ jobs:
         if: ${{ !cancelled() && steps.notify.outputs.changed == 'true' }}
         env:
           MESSAGE: ${{ steps.notify.outputs.summary }}
+          # The token that can push, for this step alone: git asks this helper for it (checkout kept none).
+          GH_TOKEN: ${{ github.token }}
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: credential.helper
+          GIT_CONFIG_VALUE_0: '!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

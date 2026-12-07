@@ -2762,6 +2762,21 @@ def test_the_test_workflow_offers_the_private_test_channel_first():
     assert "DISCORD_TEST_WEBHOOK_URL: ${{ secrets.DISCORD_TEST_WEBHOOK_URL }}" in workflow
 
 
+def test_only_the_step_that_saves_state_gets_a_token_that_can_push():
+    """No workflow's checkout keeps a token: the check, which downloads TikTok's pictures, runs without one.
+    notify.yml gives one to Save state alone, through a credential helper git asks when it pushes."""
+    for path in sorted(WORKFLOWS.glob("*.yml")):
+        text = path.read_text(encoding="utf-8")
+        checkouts = re.findall(r"- uses: actions/checkout@\S+\n((?: {8}.*\n)*)", text)
+        assert checkouts and all(re.search(r"^ +persist-credentials: false\b", step, re.M) for step in checkouts), path
+    workflow = (WORKFLOWS / "notify.yml").read_text(encoding="utf-8")
+    save = workflow[workflow.index("- name: Save state"):]  # the last step
+    assert re.findall(r"github\.token|secrets\.GITHUB_TOKEN|token:", workflow) == ["github.token"]
+    lines = {line.strip() for line in save.splitlines()}  # whole lines: "credential.helperx" is no helper
+    assert {"GH_TOKEN: ${{ github.token }}", 'GIT_CONFIG_COUNT: "1"', "GIT_CONFIG_KEY_0: credential.helper"} <= lines
+    assert """GIT_CONFIG_VALUE_0: '!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f'""" in lines
+
+
 WORKFLOWS = Path(notify.__file__).parent / ".github" / "workflows"
 SECRETS = ("TWITCH_CLIENT_ID", "TWITCH_CLIENT_SECRET", "DISCORD_WEBHOOK_URL", "DISCORD_TIKTOK_WEBHOOK_URL",
            "DISCORD_TEST_WEBHOOK_URL")
