@@ -27,7 +27,8 @@ CHECK = timedelta(minutes=5)
 CAROL = {"id": "1", "login": "carolinawwm", "display_name": "CarolinaWWM",
          "profile_image_url": "https://cdn/pfp.png"}
 REAL_FETCH_IMAGE = notify.fetch_image  # every test gets a fake one (below): tests never download anything
-JPEG, PNG = b"\xff\xd8\xff\xe0 a cover \r\n--not-a-boundary", b"\x89PNG\r\n\x1a\n a profile picture"
+REAL_LOAD_PILLOW = notify.load_pillow  # and none that installs anything: covers stay as they are (no_pillow, below)
+JPEG, PNG = b"\xff\xd8\xff\xe0 a cover \r\n--not-a-boundary", b"\x89PNG\r\n\x1a\n a picture"
 
 
 @pytest.fixture(autouse=True)
@@ -56,6 +57,22 @@ def images(monkeypatch):
     return fake
 
 
+@pytest.fixture(autouse=True)
+def no_pillow(monkeypatch):
+    """Covers stay as they are, and nothing is installed, unless a test asks for Pillow."""
+    monkeypatch.setattr(notify, "load_pillow", lambda: None)
+
+
+@pytest.fixture
+def pillow(monkeypatch):
+    """The real Pillow, to trim covers with. Tests that need it are skipped without it: only GitHub's runner does."""
+    pytest.importorskip("PIL.Image")
+    import PIL.ImageChops
+    import PIL.ImageOps
+    monkeypatch.setattr(notify, "load_pillow", lambda: PIL)
+    return PIL
+
+
 def walk(components):
     for component in components:
         yield component
@@ -70,13 +87,14 @@ def button_url(payload):
 
 
 def card(payload):
-    """What a card shows, in reading order."""
+    """What a card shows, in reading order. Never a profile picture: one picture, the cover, is the card's."""
     assert payload["flags"] == 1 << 15 and "embeds" not in payload and "content" not in payload
     parts = list(walk(payload["components"]))
+    assert not [part for part in parts if part["type"] in (9, 11)]  # no section, no thumbnail
     covers = [item["media"]["url"] for part in parts if part["type"] == 12 for item in part["items"]]
-    avatars = [part["media"]["url"] for part in parts if part["type"] == 11]
+    assert len(covers) <= 1
     return SimpleNamespace(texts=[part["content"] for part in parts if part["type"] == 10],
-                           cover=covers[0] if covers else None, avatar=avatars[0] if avatars else None)
+                           cover=covers[0] if covers else None)
 
 
 def heading(name="BeagleMommy", account="BeagleMommy", profile="https://www.tiktok.com/@beaglemommy"):
@@ -1206,30 +1224,28 @@ def test_state_is_only_written_when_it_changes(tmp_path):
 
 # --- TikTok cards: layout, pictures, fallbacks ----------------------------------------------------
 
-def test_the_embed_list_tells_who_posted_with_their_profile_picture(monkeypatch):
+def test_the_embed_list_tells_who_posted_by_their_tiktok_name(monkeypatch):
     controls = "".join(chr(c) for c in (*range(0x202A, 0x202F), *range(0x2066, 0x206A)))  # all nine of them
     page = embed_page(items=[embed_item("7710671384497769761")],
                       user={"nickname": f"  Nova \n ✨{controls} ", "avatarThumbUrl": "https://p16-sign.tiktokcdn.com/nova.jpeg"})
     monkeypatch.setattr(notify, "http", lambda *args, **kwargs: page)
     [listed] = notify.tiktok_embed_videos("renaissance.guild")
     # and without the direction controls, which would turn the rest of the heading around
-    assert (listed["nickname"], listed["avatar"]) == ("Nova ✨", "https://p16-sign.tiktokcdn.com/nova.jpeg")
+    assert listed["nickname"] == "Nova ✨"
+    assert "avatar" not in listed  # the profile picture isn't shown, so it isn't kept (or downloaded) either
 
 
-def test_a_card_shows_the_creator_with_their_picture_and_a_short_caption():
+def test_a_card_shows_who_posted_a_short_caption_and_the_cover():
     words = "word " * 60  # 300 characters
     posted = {**video(2, caption=words), "nickname": "Nova ✨", "stats": {"views": 1}}
     config = notify.TikTokConfig(ping="555", name="Lil Nao", avatar_url="https://cdn/nao.png")
-    payload = notify.tiktok_card(config, "BeagleMommy", posted, cover="https://cdn/c.jpg", avatar="https://cdn/a.jpg")
+    payload = notify.tiktok_card(config, "BeagleMommy", posted, cover="https://cdn/c.jpg")
     assert payload["components"][0] == {"type": 10, "content": "<@&555>"}  # no message text: the ping goes on top
     assert payload["allowed_mentions"] == {"parse": [], "roles": ["555"]}
     assert (payload["username"], payload["avatar_url"]) == ("Lil Nao", "https://cdn/nao.png")
-    section = payload["components"][1]["components"][0]
-    # only a section takes an accessory: Discord would refuse the card. Then the cover, the counts, the button
-    assert [part["type"] for part in payload["components"][1]["components"]] == [9, 12, 10, 1]
-    assert section["accessory"] == {"type": 11, "media": {"url": "https://cdn/a.jpg"},
-                                    "description": "Nova ✨'s profile picture"}
-    title, caption = [text["content"] for text in section["components"]]
+    # the heading, the caption, the cover, the counts, the button: no profile picture next to the cover
+    assert [part["type"] for part in payload["components"][1]["components"]] == [10, 10, 12, 10, 1]
+    ping, title, caption = card(payload).texts[:3]
     assert title == heading("Nova ✨")  # the TikTok name, with the account as config.toml spells it under it
     assert caption == ("word " * 39).strip() + "…" and len(caption) <= notify.CAPTION_LIMIT  # cut at a word
     assert card(payload).cover == "https://cdn/c.jpg"
@@ -1245,7 +1261,7 @@ def test_a_card_footer_shows_every_count_there_is():
     assert notify._card_footer({"stats": {"views": 0}}) == ""  # never a misleading 0
 
 
-def test_a_card_without_picture_cover_or_caption_still_says_who_posted():
+def test_a_card_without_cover_or_caption_still_says_who_posted():
     payload = notify.tiktok_card(notify.TikTokConfig(), "some.one_2", {"caption": " \n "})
     [container] = payload["components"]
     assert [part["type"] for part in container["components"]] == [10, 1]  # the heading and the button
@@ -1256,6 +1272,26 @@ def test_a_card_without_picture_cover_or_caption_still_says_who_posted():
     assert "username" not in payload and "avatar_url" not in payload
     # two can (_b_), so such an account is written out, escaped, without the link
     assert card(notify.tiktok_card(notify.TikTokConfig(), "a_b_c", {})).texts[0].endswith("\n" + r"-# \@a\_b\_c")
+
+
+def test_a_caption_of_only_hashtags_is_small_and_grey():
+    def caption_of(text):
+        return card(notify.tiktok_card(notify.TikTokConfig(), "x", {"caption": text})).texts[1:]
+    assert caption_of("#wherewindsmeetgame #wwm\n\n#wherewindsmeet ") == ["-# #wherewindsmeetgame #wwm #wherewindsmeet"]
+    assert caption_of("#a" + chr(0x3000) + "#b\t#c\r\n#d") == ["-# #a #b #c #d"]  # on one line: subtext is one line
+    hostile = "#a*b* #@everyone #<@1> ## #[x](https://evil.example)"
+    assert caption_of(hostile) == ["-# " + notify._card_caption(hostile)]  # escaped as any caption
+    assert caption_of(hostile)[0].startswith(r"-# #a\*b\* #\@everyone #\<@1\> ## #\[x\]")
+    assert caption_of("## #wwm") == [r"-# \## #wwm"]  # never a heading, at the start of the line either
+    many = " ".join(f"#tag{n}" for n in range(60))
+    [shown] = caption_of(many)
+    assert shown.startswith("-# #tag0 #tag1 ") and shown.endswith("…") and len(shown) <= 3 + notify.CAPTION_LIMIT
+    # with any other word it is a caption like any other, and a lone "#" is no hashtag
+    assert caption_of("new build #wwm") == ["new build #wwm"]
+    assert caption_of("#wwm @friend") == ["#wwm @friend"]
+    assert caption_of("# big news") == [r"\# big news"]
+    assert caption_of("#wwm # #fyp") == ["#wwm # #fyp"]
+    assert caption_of(" \n ") == []
 
 
 def test_an_account_starting_like_here_or_everyone_is_still_a_link_and_never_a_mention():
@@ -1399,8 +1435,8 @@ def test_a_long_caption_is_cut_at_line_breaks_too_and_never_before_its_middle():
     assert notify._card_caption("a\r\r\r\rb") == "a\n\nb"  # a lone \r is a line break too
 
 
-def test_pictures_are_uploaded_so_they_outlive_tiktoks_links(images):
-    """TikTok's picture links expire after about two days; a card shows copies uploaded to Discord."""
+def test_the_cover_is_uploaded_so_it_outlives_tiktoks_link(images):
+    """TikTok's cover links expire after about two days; a card shows a copy uploaded to Discord."""
     state, hook = {"streams": {}, "tiktok": {"beaglemommy": {"seen": [video(1)["id"]]}}}, FakeWebhook()
     views = {"n": 5}
     listing = lambda handle: [{**video(n), "nickname": "Beagle", "avatar": "https://cdn/avatar.jpg",
@@ -1410,48 +1446,64 @@ def test_pictures_are_uploaded_so_they_outlive_tiktoks_links(images):
                                          list_videos=listing)
     assert run(ON_TIME) == ["BeagleMommy uploaded a new TikTok"]
     [post], [files] = hook.sent, hook.uploads
-    assert files == [("cover.jpg", JPEG), ("avatar.png", PNG)]
-    assert (card(post).cover, card(post).avatar) == ("attachment://cover.jpg", "attachment://avatar.png")
-    assert post["attachments"] == [{"id": 0, "filename": "cover.jpg"}, {"id": 1, "filename": "avatar.png"}]
+    assert files == [("cover.jpg", JPEG)] and images.asked == [video(2)["cover"]]  # never a profile picture
+    assert card(post).cover == "attachment://cover.jpg"
+    assert post["attachments"] == [{"id": 0, "filename": "cover.jpg"}]
     [followed] = state["tiktok"]["beaglemommy"]["posted"]
-    assert followed["files"] == {"cover.jpg": "1010", "avatar.png": "1011"}  # Discord's ids for them
+    assert followed["files"] == {"cover.jpg": "1010"}  # Discord's id for it
 
     views["n"] = 90
     images.images.clear()  # updates never download anything again
     run(ON_TIME + timedelta(hours=1))
     [(message_id, update)] = hook.edits
-    # kept as they are: Discord finds attachment://<file> on an edit by the filename listed with the id
-    assert message_id == "101" and update["attachments"] == [{"id": "1010", "filename": "cover.jpg"},
-                                                             {"id": "1011", "filename": "avatar.png"}]
-    assert (card(update).cover, card(update).avatar) == ("attachment://cover.jpg", "attachment://avatar.png")
+    # kept as it is: Discord finds attachment://<file> on an edit by the filename listed with the id
+    assert message_id == "101" and update["attachments"] == [{"id": "1010", "filename": "cover.jpg"}]
+    assert card(update).cover == "attachment://cover.jpg"
     assert card(update).texts[-1].startswith("-# ▶️ 90 views")
     assert hook.uploads == [files]  # and nothing uploaded again
     pinged = notify.TikTokConfig(ping="everyone")
     assert notify.tiktok_card_update(pinged, "BeagleMommy", video(2), followed)["allowed_mentions"] == {"parse": []}
 
 
-def test_a_picture_that_cant_be_downloaded_is_linked_instead(images, capsys):
-    hook = FakeWebhook()
-    images.images = {"https://cdn/avatar.jpg": (PNG, "png")}  # the cover's download fails
-    posted = notify.post_tiktok_video(TIKTOK_CONFIG, hook, "BeagleMommy",
-                                      {**video(2), "avatar": "https://cdn/avatar.jpg"})
-    assert posted == {"message_id": "101", "layout": "card", "files": {"avatar.png": "1010"}}
-    assert (card(hook.sent[0]).cover, card(hook.sent[0]).avatar) == (video(2)["cover"], "attachment://avatar.png")
+def test_a_cover_that_cant_be_downloaded_is_linked_instead(images, capsys):
+    hook = FakeWebhook()  # TikTok's image server refuses the download
+    posted = notify.post_tiktok_video(TIKTOK_CONFIG, hook, "BeagleMommy", video(2))
+    assert posted == {"message_id": "101", "layout": "card"} and hook.uploads == [None]
+    assert card(hook.sent[0]).cover == video(2)["cover"]
     assert "couldn't download the cover (HTTP 403), so it is linked instead" in capsys.readouterr().out
 
 
-def test_without_time_left_the_pictures_are_linked(images, capsys):
+def test_without_time_left_the_cover_is_linked(images, capsys):
     """Downloads are what can make a check outlast the job, so they stop once the TikTok budget is spent."""
     images.images = {video(2)["cover"]: (JPEG, "jpg")}
     entry, hook = {"seen": [video(1)["id"]]}, FakeWebhook()
     notify.announce_videos(TIKTOK_CONFIG, entry, "BeagleMommy", [video(2), video(1)], hook, deadline=0)
     assert images.asked == [] and hook.uploads == [None] and card(hook.sent[0]).cover == video(2)["cover"]
-    assert "no time left to download the pictures, so they are linked instead" in capsys.readouterr().out
+    assert "no time left to download the cover, so it is linked instead" in capsys.readouterr().out
     notify.announce_videos(TIKTOK_CONFIG, entry, "BeagleMommy", [video(3), video(2)], hook,
                            deadline=time.monotonic() + 60)
     assert images.asked == [video(3)["cover"]]
-    notify.post_tiktok_video(TIKTOK_CONFIG, hook, "BeagleMommy", {**video(4), "cover": ""}, download=False)
+    notify.post_tiktok_video(TIKTOK_CONFIG, hook, "BeagleMommy", {**video(4), "cover": ""}, deadline=0)
     assert "no time left" not in capsys.readouterr().out  # nothing to download, nothing to say
+
+
+def test_a_cover_downloaded_only_past_the_deadline_is_uploaded_untrimmed(monkeypatch, capsys):
+    """Trimming may install Pillow first: begun only within the check's budget, it fits the job's time limit."""
+    clock = [100.0]
+
+    def download(url):
+        clock[0] += 5  # the check's budget runs out meanwhile
+        return JPEG, "jpg"
+    trimmed = []
+    monkeypatch.setattr(notify.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(notify, "fetch_image", download)
+    monkeypatch.setattr(notify, "trim_cover", lambda data, extension, account: trimmed.append(data) or (PNG, "png"))
+    hook = FakeWebhook()
+    notify.post_tiktok_video(TIKTOK_CONFIG, hook, "BeagleMommy", video(2), deadline=103)
+    assert trimmed == [] and hook.uploads == [[("cover.jpg", JPEG)]]
+    assert "TikTok @BeagleMommy: no time left to trim the cover, so it is uploaded as it is" in capsys.readouterr().out
+    notify.post_tiktok_video(TIKTOK_CONFIG, hook, "BeagleMommy", video(3), deadline=clock[0] + 10)  # 5 s to spare
+    assert trimmed == [JPEG] and hook.uploads[-1] == [("cover.png", PNG)]
 
 
 @pytest.mark.parametrize("config, sources", [
@@ -1459,7 +1511,7 @@ def test_without_time_left_the_pictures_are_linked(images, capsys):
     (CONNECTED, {"list_videos": no_list, "fetch_videos": FakeVideos([video(1), video(2), video(3)])}),  # official API
 ])
 def test_downloads_stop_once_the_checks_time_budget_is_spent(monkeypatch, images, capsys, config, sources):
-    """A download can take IMAGE_TIMEOUT: past TIKTOK_BUDGET the pictures are linked, so the job ends in time (one
+    """A download can take IMAGE_TIMEOUT: past TIKTOK_BUDGET covers are linked, so the job ends in time (one
     cancelled at its time limit never saves what it posted, and the next run posts it again). Decided per video."""
     images.images = {video(n)["cover"]: (JPEG, "jpg") for n in (2, 3)}
     state, hook = {"streams": {}, "tiktok": {"beaglemommy": {"seen": [video(1)["id"]]}}}, FakeWebhook()
@@ -1468,7 +1520,7 @@ def test_downloads_stop_once_the_checks_time_budget_is_spent(monkeypatch, images
     assert notify.check_tiktok(config, state, hook, ON_TIME, fetch=FakeTikTok(), **sources) == [
         "BeagleMommy uploaded a new TikTok"] * 2
     assert hook.uploads == [[("cover.jpg", JPEG)], None] and images.asked == [video(2)["cover"]]
-    assert "no time left to download the pictures, so they are linked instead" in capsys.readouterr().out
+    assert "no time left to download the cover, so it is linked instead" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("error", [TypeError("an answer nobody expected"), AttributeError("'list' has no 'get'"),
@@ -1485,27 +1537,6 @@ def test_whatever_reading_discords_answer_raises_the_post_still_counts(monkeypat
     assert notify.announce_videos(TIKTOK_CONFIG, entry, "BeagleMommy", listed, hook, now=ON_TIME) == [
         "BeagleMommy uploaded a new TikTok"]
     assert video(2)["id"] in entry["seen"] and "posted" not in entry and len(hook.sent) == 1  # posted, not followed
-
-
-def test_a_post_with_one_upload_discord_doesnt_show_is_never_updated(images, capsys):
-    """One missing id is enough: an update lists only the files it knows, and Discord removes the others."""
-    images.images = {video(2)["cover"]: (JPEG, "jpg"), "https://cdn/avatar.jpg": (PNG, "png")}
-    hook = FakeWebhook()
-    real_post = hook.post
-
-    def post(payload, files=None):
-        message = real_post(payload, files)
-        for media in pictures(message["components"]):
-            if "/avatar.png" in media["url"]:
-                del media["attachment_id"]  # the answer shows the cover's id, not the profile picture's
-        return message
-    hook.post = post
-    entry = {"seen": [video(1)["id"]]}
-    listed = [{**video(2), "avatar": "https://cdn/avatar.jpg", "stats": {"views": 5}}, video(1)]
-    notify.announce_videos(TIKTOK_CONFIG, entry, "BeagleMommy", listed, hook, now=ON_TIME)
-    assert hook.uploads == [[("cover.jpg", JPEG), ("avatar.png", PNG)]]
-    assert "posted" not in entry  # never updated: an update would remove the profile picture
-    assert "doesn't show where avatar.png went" in capsys.readouterr().out
 
 
 def test_ids_listed_only_under_attachments_are_found_too(images):
@@ -1526,7 +1557,7 @@ def test_ids_listed_only_under_attachments_are_found_too(images):
 
 
 def test_a_post_whose_uploads_discord_doesnt_show_is_never_updated(images, capsys, monkeypatch):
-    """An update lists the files to keep; without their ids, it would remove the pictures."""
+    """An update lists the files to keep; without the cover's id, it would remove the cover."""
     images.images = {video(2)["cover"]: (JPEG, "jpg")}
     state, hook = {"streams": {}, "tiktok": {"beaglemommy": {"seen": [video(1)["id"]]}}}, FakeWebhook()
     hook.hide_ids = True
@@ -1553,7 +1584,8 @@ def test_what_discord_refuses_is_posted_with_links_then_as_an_embed(images, caps
         assert notify.post_tiktok_video(TIKTOK_CONFIG, hook, "BeagleMommy", video(2)) == {"message_id": "101",
                                                                                          "layout": "card"}
         assert card(hook.sent[0]).cover == video(2)["cover"] and hook.uploads == [None]
-        assert "Discord refused the uploaded pictures" in capsys.readouterr().out
+        assert "Discord refused the uploaded cover" in (out := capsys.readouterr().out)
+        assert "posting with a link to it instead" in out
 
     hook = FakeWebhook()
     hook.fail_send = [discord_error(413, 40005), discord_error(400, 50035)]  # the card isn't taken either
@@ -1574,6 +1606,346 @@ def test_what_discord_refuses_is_posted_with_links_then_as_an_embed(images, caps
         with pytest.raises(HttpError):  # maybe posted after all, or a problem no other layout solves
             notify.post_tiktok_video(TIKTOK_CONFIG, hook, "BeagleMommy", video(2))
         assert hook.fail_send == [] and hook.sent == []  # tried once
+
+
+# --- Trimming a cover's black bars -------------------------------------------------------------------
+
+def raster(width, height, top, bottom, black=0, light=200, lines=None):
+    """The brightest of R, G and B of each pixel of a letterboxed cover: `top` and `bottom` rows of `black`,
+    the picture's rows `light` in between, and any rows `lines` gives ({row: bytes}) instead."""
+    rows = [bytes([black]) * width] * top + [bytes([light]) * width] * (height - top - bottom)
+    rows += [bytes([black]) * width] * bottom
+    for row, line in (lines or {}).items():
+        rows[row] = line
+    return b"".join(rows)
+
+
+def test_black_bars_above_and_below_a_picture_are_found():
+    # a 16:9 clip in a 9:16 frame: 656 rows of black above it and below it
+    assert notify.find_bars(raster(1080, 1920, 656, 656), 1080, 1920) == (656, 1264)
+    assert notify.find_bars(raster(1080, 1920, 650, 662), 1080, 1920) == (650, 1258)  # a few rows off centre
+    # video black is 0, or 16 in the TV range; JPEG makes it a little lighter at times, never grey
+    for black in (16, 24):
+        assert notify.find_bars(raster(1080, 1920, 656, 656, black=black), 1080, 1920) == (656, 1264)
+    assert notify.find_bars(raster(1080, 1920, 656, 656, black=25), 1080, 1920) is None
+
+
+def test_the_black_of_a_bar_is_the_middle_shade_of_its_outer_rows():
+    """JPEG's noise makes a bar's black uneven. Its black is the middle shade of its four outermost rows: not
+    its darkest or its brightest pixels, nor one odd row at the edge."""
+    noisy = bytes([12, 16, 20]) * 360  # TV black, give or take 4
+    lines = {row: noisy for row in [*range(656), *range(1264, 1920)]}
+    assert notify.find_bars(raster(1080, 1920, 656, 656, lines=lines), 1080, 1920) == (656, 1264)
+    edge = bytes([10, 22]) * 540  # 16 on average, but no pixel of it is
+    lines = {0: edge, 1919: edge}
+    assert notify.find_bars(raster(1080, 1920, 656, 656, black=16, lines=lines), 1080, 1920) == (656, 1264)
+
+
+def test_only_a_pair_of_bars_counts():
+    """One dark side alone, or one much thicker than the other, is part of the picture: a night sky, say."""
+    assert notify.find_bars(raster(100, 1000, 300, 0), 100, 1000) is None
+    assert notify.find_bars(raster(100, 1000, 0, 300), 100, 1000) is None
+    assert notify.find_bars(raster(100, 1000, 300, 224), 100, 1000) is None  # under 3/4 of the other one
+    assert notify.find_bars(raster(100, 1000, 300, 225), 100, 1000) == (300, 775)
+    assert notify.find_bars(raster(100, 1000, 225, 300), 100, 1000) == (225, 700)
+    both = raster(100, 1000, 300, 300)
+    tinted = both[:-300 * 100] + bytes([5]) * 300 * 100  # the bottom one a different black
+    assert notify.find_bars(tinted, 100, 1000) is None
+    assert notify.find_bars(both[:-300 * 100] + bytes([4]) * 300 * 100, 100, 1000) == (300, 700)
+
+
+def test_a_bar_ends_at_the_first_row_with_text_a_logo_or_a_light():
+    def row(*lit, level=0, value=255):
+        line = bytearray([level]) * 1080
+        for x in lit:
+            line[x] = value
+        return bytes(line)
+    found = lambda line: notify.find_bars(raster(1080, 1920, 656, 656, lines={500: line}), 1080, 1920)
+    assert found(row(10, 20, 30, 40)) == (500, 1264)  # 4 lit pixels of 1080: text, kept with the picture
+    assert found(row(10, 20, 30)) == (656, 1264)  # 3 (0.3 %) are JPEG's noise
+    assert found(row(10, 20, 30, 40, value=12)) == (656, 1264)  # no brighter than black + 12: noise
+    assert found(row(10, 20, 30, 40, value=13)) == (500, 1264)
+    assert found(row(level=3)) == (656, 1264)  # a row a shade lighter is still bar
+    assert found(row(level=4)) == (500, 1264)  # a lighter one is picture
+    # a bar stops at the picture, however dark the picture is
+    assert notify.find_bars(raster(1080, 1920, 656, 656, light=4), 1080, 1920) == (656, 1264)
+
+
+def test_a_black_or_tiny_cover_is_left_as_it_is():
+    assert notify.find_bars(bytes(1080 * 1920), 1080, 1920) is None  # a black first frame
+    assert notify.find_bars(bytes(1080 * 1921), 1080, 1921) is None
+    assert notify.find_bars(bytes([200]), 1, 1) is None
+
+
+def test_bars_are_only_trimmed_when_discord_then_shows_the_picture_larger():
+    # Discord fits a card's picture into 550 x 350: a tall one is as tall as that, whatever its bars
+    assert notify.find_bars(raster(100, 1000, 101, 101), 100, 1000) == (101, 899)  # 1.253 times larger
+    assert notify.find_bars(raster(100, 1000, 100, 99), 100, 1000) is None  # 1.248 times
+    # a wide frame is as wide as Discord shows it already: its letterbox stays
+    assert notify.find_bars(raster(1920, 1080, 138, 138), 1920, 1080) is None
+    # and a wide picture is at most 550 wide: trimmed, it gains only up to that width
+    assert notify.find_bars(raster(1000, 820, 92, 92), 1000, 820) == (92, 728)  # 1.29 times larger
+    assert notify.find_bars(raster(1000, 780, 150, 150), 1000, 780) is None  # 1.23 times
+    # Discord never enlarges a picture: a small cover gains only up to its own size
+    assert notify.find_bars(raster(360, 640, 160, 160), 360, 640) == (160, 480)
+    assert notify.find_bars(raster(200, 280, 20, 20), 200, 280) is None  # 200 x 240 is already shown as it is
+    assert notify.find_bars(raster(200, 400, 60, 60), 200, 400) is None  # 200 x 280 only 1.14 times larger
+
+
+def test_what_is_left_must_still_look_like_a_video():
+    assert notify.find_bars(raster(1000, 2000, 800, 800), 1000, 2000) == (800, 1200)  # 2.5 : 1
+    assert notify.find_bars(raster(1000, 2000, 800, 801), 1000, 2000) is None  # a strip: a title on black, say
+
+
+def letterboxed(size=(540, 960), picture=(0, 300, 540, 660), mode="RGB", fmt="JPEG", **save):
+    """A cover with black bars: a frame of `size`, black, with a picture where the box `picture` says."""
+    from PIL import Image, ImageDraw
+    image = Image.new("RGB", size)
+    clip = Image.new("RGB", (picture[2] - picture[0], picture[3] - picture[1]), (40, 90, 160))
+    draw = ImageDraw.Draw(clip)
+    for x in range(0, clip.width, 20):  # some edges, for JPEG to blur
+        draw.line((x, 0, x, clip.height), fill=(220, 180, 60), width=3)
+    for y in range(7, clip.height, 25):  # and no two rows alike
+        draw.line((0, y, clip.width, y + 9), fill=(250, 250, 250), width=2)
+    image.paste(clip, picture[:2])
+    out = io.BytesIO()
+    image.convert(mode).save(out, fmt, **save)
+    return out.getvalue()
+
+
+def picture_of(data):
+    from PIL import Image
+    with Image.open(io.BytesIO(data)) as image:
+        image.load()
+        return image
+
+
+def test_a_cover_is_uploaded_without_its_black_bars(pillow, capsys):
+    data = letterboxed(fmt="PNG")
+    trimmed, extension = notify.trim_cover(data, "png", "BeagleMommy")
+    assert extension == "png" and picture_of(trimmed).size == (540, 360)  # exactly the picture
+    assert picture_of(trimmed).tobytes() == picture_of(data).crop((0, 300, 540, 660)).tobytes()  # not resized
+    assert "TikTok @BeagleMommy: trimmed the black bars off the cover (540x960 -> 540x360)" in capsys.readouterr().out
+    for extension, fmt, save in (("jpg", "JPEG", {"quality": 75}), ("webp", "WEBP", {"quality": 80})):
+        data = letterboxed(fmt=fmt, **save)
+        trimmed, new_extension = notify.trim_cover(data, extension, "BeagleMommy")
+        source, shown = picture_of(data).convert("RGB"), picture_of(trimmed)
+        assert new_extension == "png" and shown.format == "PNG" and shown.width == 540
+        # JPEG's noise may leave a few rows of bar, never takes a row of the picture; and the pixels are the same
+        [top] = [top for top in range(280, 301) if source.crop((0, top, 540, top + shown.height)).tobytes() ==
+                 shown.tobytes()]
+        assert top + shown.height in range(660, 681)
+
+
+def test_a_cover_without_bars_or_with_one_dark_side_stays_as_it_is(pillow, capsys):
+    plain = letterboxed(picture=(0, 0, 540, 960))
+    assert notify.trim_cover(plain, "jpg", "BeagleMommy") == (plain, "jpg")
+    night = letterboxed(picture=(0, 400, 540, 960))  # a black sky above, nothing below
+    assert notify.trim_cover(night, "jpg", "BeagleMommy") == (night, "jpg")
+    out = capsys.readouterr().out
+    assert out.count("TikTok @BeagleMommy: the cover has no black bars worth trimming") == 2 and "::" not in out
+
+
+def test_a_dark_blue_sky_is_picture_not_bar(pillow):
+    """A bar is black in red, green and blue: a deep blue night sky is picture, however dark it looks."""
+    from PIL import Image
+    image = Image.new("RGB", (540, 960))
+    image.paste((0, 0, 26), (0, 300, 540, 660))  # as dark as 3 in grey
+    out = io.BytesIO()
+    image.save(out, "PNG")
+    trimmed, extension = notify.trim_cover(out.getvalue(), "png", "BeagleMommy")
+    assert extension == "png" and picture_of(trimmed).size == (540, 360)
+
+
+def test_the_bars_are_found_the_way_discord_shows_the_cover(pillow):
+    """A photo can be stored lying on its side, with a note to turn it (EXIF). Discord turns it, and so does this."""
+    from PIL import Image
+    exif = Image.Exif()
+    exif[0x0112] = 6  # turn it a quarter clockwise to show it
+    lying = letterboxed(size=(960, 540), picture=(300, 0, 660, 540), quality=90, exif=exif.tobytes())
+    trimmed, extension = notify.trim_cover(lying, "jpg", "BeagleMommy")
+    assert extension == "png" and picture_of(trimmed).width == 540 and picture_of(trimmed).height in range(360, 401)
+    assert 0x0112 not in picture_of(trimmed).getexif()  # nothing turns it a second time
+
+
+def test_a_cover_keeps_its_colours(pillow):
+    icc = b"an RGB colour profile"
+    trimmed, _ = notify.trim_cover(letterboxed(fmt="PNG", icc_profile=icc), "png", "BeagleMommy")
+    assert picture_of(trimmed).info.get("icc_profile") == icc
+    # a profile for CMYK colours doesn't fit the RGB of the trimmed cover
+    trimmed, _ = notify.trim_cover(letterboxed(mode="CMYK", quality=90, icc_profile=icc), "jpg", "BeagleMommy")
+    assert picture_of(trimmed).mode == "RGB" and "icc_profile" not in picture_of(trimmed).info
+
+
+def test_some_covers_are_never_trimmed(pillow, monkeypatch, capsys):
+    from PIL import Image
+    gif = b"GIF89a an animated cover"
+    monkeypatch.setattr(notify, "load_pillow", lambda: pytest.fail("a GIF needs no Pillow"))
+    assert notify.trim_cover(gif, "gif", "BeagleMommy") == (gif, "gif")
+    monkeypatch.setattr(notify, "load_pillow", lambda: pillow)
+    frames = [picture_of(letterboxed(fmt="PNG")), Image.new("RGB", (540, 960), (90, 90, 90))]
+    out = io.BytesIO()
+    frames[0].save(out, "PNG", save_all=True, append_images=frames[1:])  # an animated PNG
+    animated = out.getvalue()
+    assert notify.trim_cover(animated, "png", "BeagleMommy") == (animated, "png")
+    see_through = letterboxed(mode="RGBA", fmt="PNG")  # its transparency would be lost
+    assert notify.trim_cover(see_through, "png", "BeagleMommy") == (see_through, "png")
+    deep = Image.new("I;16", (540, 960))  # 16-bit grey would turn white
+    deep.paste(20000, (0, 300, 540, 660))
+    out = io.BytesIO()
+    deep.save(out, "PNG")
+    deep = out.getvalue()
+    assert picture_of(deep).mode.startswith("I") and notify.trim_cover(deep, "png", "BeagleMommy") == (deep, "png")
+    monkeypatch.setattr(notify, "MAX_COVER_PIXELS", 540 * 960 - 1)
+    big = letterboxed()
+    assert notify.trim_cover(big, "jpg", "BeagleMommy") == (big, "jpg")
+    message = "the cover is animated, very large or not a plain picture, so it isn't trimmed"
+    assert capsys.readouterr().out.count(message) == 4
+
+
+def test_a_cover_pillow_cant_trim_is_uploaded_as_it_is(pillow, monkeypatch, capsys):
+    assert notify.trim_cover(JPEG, "jpg", "BeagleMommy") == (JPEG, "jpg")  # cut off, or no picture at all
+    assert re.fullmatch(r"::warning::TikTok @BeagleMommy: couldn't trim the cover \((OSError|UnidentifiedImageError)\), "
+                        r"so it is uploaded as it is\n", capsys.readouterr().out)
+    data = letterboxed(fmt="PNG")
+    assert notify.trim_cover(data, "jpg", "BeagleMommy") == (data, "jpg")  # only what fetch_image said it is
+    capsys.readouterr()
+    monkeypatch.setattr(notify, "MAX_IMAGE_BYTES", 1000)  # what Discord is sent stays within the limit
+    assert notify.trim_cover(data, "png", "BeagleMommy") == (data, "png")
+    assert "::warning::TikTok @BeagleMommy: the trimmed cover is too big, so it is uploaded as it was" in (
+        capsys.readouterr().out)
+    monkeypatch.setattr(pillow.Image, "MAX_IMAGE_PIXELS", 1000)  # Pillow's own refusal is no OSError
+    assert notify.trim_cover(data, "png", "BeagleMommy") == (data, "png")
+    assert capsys.readouterr().out == ("::warning::TikTok @BeagleMommy: couldn't trim the cover "
+                                       "(DecompressionBombError), so it is uploaded as it is\n")
+
+
+def test_trimming_that_takes_too_long_is_given_up(pillow, monkeypatch, capsys):
+    """A JPEG can make decoding it take minutes (any number of passes over the picture): given up after
+    TRIM_TIMEOUT, the cover is uploaded as it is, long before the job's time limit."""
+    release = threading.Event()
+    monkeypatch.setattr(notify, "find_bars", lambda *args: release.wait(5) and None)  # stuck until released
+    monkeypatch.setattr(notify, "TRIM_TIMEOUT", 0.2)
+    data = letterboxed(fmt="PNG")
+    try:
+        started = time.monotonic()
+        assert notify.trim_cover(data, "png", "BeagleMommy") == (data, "png")
+        assert time.monotonic() - started < 2
+    finally:
+        release.set()
+    assert capsys.readouterr().out == ("::warning::TikTok @BeagleMommy: couldn't trim the cover (it took too long), "
+                                       "so it is uploaded as it is\n")
+
+
+def test_a_trimmed_cover_is_uploaded_as_a_png_and_kept_by_updates(pillow, images):
+    images.images = {video(2)["cover"]: (letterboxed(quality=80), "jpg")}
+    hook = FakeWebhook()
+    posted = notify.post_tiktok_video(TIKTOK_CONFIG, hook, "BeagleMommy", {**video(2), "stats": {"views": 5}})
+    [[(name, uploaded)]] = hook.uploads
+    assert name == "cover.png" and picture_of(uploaded).size[0] == 540 and picture_of(uploaded).size[1] < 400
+    assert card(hook.sent[0]).cover == "attachment://cover.png"
+    assert hook.sent[0]["attachments"] == [{"id": 0, "filename": "cover.png"}]
+    assert posted == {"message_id": "101", "layout": "card", "files": {"cover.png": "1010"}}
+    update = notify.tiktok_card_update(TIKTOK_CONFIG, "BeagleMommy", video(2), posted)
+    assert card(update).cover == "attachment://cover.png"
+    assert update["attachments"] == [{"id": "1010", "filename": "cover.png"}]
+    # the cover by its name, not its place (state.json keeps a post's files sorted); every file is kept
+    two = {"message_id": "101", "layout": "card", "files": {"avatar.png": "1011", "cover.jpg": "1010"}}
+    update = notify.tiktok_card_update(TIKTOK_CONFIG, "BeagleMommy", video(2), two)
+    assert card(update).cover == "attachment://cover.jpg"
+    assert update["attachments"] == [{"id": "1011", "filename": "avatar.png"}, {"id": "1010", "filename": "cover.jpg"}]
+
+
+@pytest.fixture
+def real_load_pillow(monkeypatch):
+    """load_pillow as it is, with Pillow missing until pip (faked) installs it. Returns the calls to pip."""
+    monkeypatch.setattr(notify, "load_pillow", REAL_LOAD_PILLOW)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    have, calls = {"pillow": False}, []
+
+    def import_pillow():
+        if not have["pillow"]:
+            raise ImportError("No module named 'PIL'")
+        return "PIL"
+
+    def run(command, **options):
+        calls.append((command, options))
+        have["pillow"] = True
+    monkeypatch.setattr(notify, "_import_pillow", import_pillow)
+    monkeypatch.setattr(notify.subprocess, "run", run)
+    REAL_LOAD_PILLOW.cache_clear()
+    yield SimpleNamespace(calls=calls, have=have)
+    REAL_LOAD_PILLOW.cache_clear()
+
+
+def test_pillow_is_installed_on_githubs_runner_only_and_only_once(real_load_pillow, runner, monkeypatch, tmp_path,
+                                                                 capsys):
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    path = list(sys.path)
+    assert notify.load_pillow() == "PIL" and notify.load_pillow() == "PIL"
+    [(command, options)] = real_load_pillow.calls  # once a run
+    target = str(tmp_path / "pillow")
+    assert command == [sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "--no-input",
+                       "--no-deps", "--only-binary=:all:", "--require-hashes", "--target", target,
+                       "-r", str(Path(notify.__file__).parent / "requirements-covers.txt")]
+    assert options == {"check": True, "capture_output": True, "timeout": notify.PILLOW_TIMEOUT}
+    assert sys.path == path + [target]  # after everything else: it can't stand in for another module
+    assert capsys.readouterr().out == ""
+
+
+def test_pillow_is_never_installed_on_a_pc_or_when_its_there(real_load_pillow, runner, monkeypatch, tmp_path):
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    real_load_pillow.have["pillow"] = True
+    assert notify.load_pillow() == "PIL" and real_load_pillow.calls == []
+    notify.load_pillow.cache_clear()
+    real_load_pillow.have["pillow"] = False
+    for unset in ("GITHUB_ACTIONS", "RUNNER_TEMP"):
+        with monkeypatch.context() as changed:
+            changed.delenv(unset)
+            assert notify.load_pillow() is None and real_load_pillow.calls == []
+            notify.load_pillow.cache_clear()
+
+
+@pytest.mark.parametrize("trouble, said", [
+    (subprocess.CalledProcessError(1, "pip", stderr=b"Collecting pillow==13.0.0\n"
+                                   b"ERROR: Could not find a version that satisfies the requirement pillow==13.0.0\n\n"),
+     "ERROR: Could not find a version that satisfies the requirement pillow==13.0.0"),
+    (subprocess.CalledProcessError(1, "pip", stderr=(
+        b"Collecting pillow==13.0.0\n  Downloading pillow-13.0.0-cp314-cp314-manylinux_2_27_x86_64.whl (7.0 MB)\n"
+        b"ERROR: THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENTS FILE. If you have updated the package "
+        b"versions, please update the hashes. Otherwise, examine the package contents carefully; someone may have "
+        b"tampered with them.\n    pillow==13.0.0 from https://files.pythonhosted.org/x.whl:\n"
+        b"        Expected sha256 42d63be3\n             Got        ba0d02aa\n\n")),
+     "ERROR: THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENTS FILE. If you have updated the package "
+     "versions, please update the hashes. Otherwise, examine the package contents carefully; someon…"),
+    (subprocess.CalledProcessError(1, "pip", stderr=b"  a last line, no ERROR line\n\n"), "a last line, no ERROR line"),
+    (subprocess.CalledProcessError(1, "pip", stderr=None), "CalledProcessError"),
+    (subprocess.TimeoutExpired("pip", 60), "TimeoutExpired"),
+    (FileNotFoundError(2, "No such file or directory"), "FileNotFoundError"),
+    (None, "ImportError"),  # pip did its part, and still no Pillow
+])
+def test_without_pillow_covers_keep_their_bars(real_load_pillow, runner, monkeypatch, tmp_path, capsys, trouble, said):
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+
+    def run(command, **options):
+        real_load_pillow.calls.append(command)
+        if trouble:
+            raise trouble
+    monkeypatch.setattr(notify.subprocess, "run", run)
+    assert notify.load_pillow() is None and notify.load_pillow() is None
+    assert len(real_load_pillow.calls) == 1  # tried once a run
+    assert capsys.readouterr().out == (f"::warning::Lil Nao: couldn't install Pillow ({said}), so covers keep "
+                                       "their black bars\n")
+    assert notify.trim_cover(b"\xff\xd8\xff a cover", "jpg", "x") == (b"\xff\xd8\xff a cover", "jpg")
+
+
+def test_pillow_is_one_version_checked_by_its_hashes():
+    text = (Path(notify.__file__).parent / "requirements-covers.txt").read_text(encoding="utf-8")
+    lines = [line for line in text.replace("\\\n", " ").splitlines() if line.strip() and not line.startswith("#")]
+    [requirement] = lines
+    name, *hashes = requirement.split()
+    assert re.fullmatch(r"pillow==\d+\.\d+\.\d+", name) and len(hashes) >= 1
+    assert all(re.fullmatch(r"--hash=sha256:[0-9a-f]{64}", option) for option in hashes)
 
 
 GONE = [discord_error(404, notify.UNKNOWN_WEBHOOK), discord_error(401, 50027)]  # deleted, or a new token
@@ -1808,12 +2180,14 @@ def test_a_download_gets_a_time_limit_in_all(monkeypatch, runner):
     assert worker.daemon and waited == notify.IMAGE_TIMEOUT
 
 
-def test_downloads_fit_in_the_jobs_time_limit():
-    """The last video posted within TIKTOK_BUDGET may still download both its pictures."""
+def test_downloads_and_trimming_fit_in_the_jobs_time_limit():
+    """The last video posted within TIKTOK_BUDGET may still download its cover, and trim it if the download
+    ended within the budget too (installing Pillow first, in the run's first trim)."""
     workflow = (Path(notify.__file__).parent / ".github" / "workflows" / "notify.yml").read_text(encoding="utf-8")
     job_limit = int(re.search(r"timeout-minutes: (\d+)", workflow)[1]) * 60
+    after_budget = max(notify.IMAGE_TIMEOUT, notify.PILLOW_TIMEOUT + notify.TRIM_TIMEOUT)
     # the rest of the job (setting up, Twitch, posting, saving state.json) keeps at least two minutes
-    assert notify.TIKTOK_BUDGET + 2 * notify.IMAGE_TIMEOUT <= job_limit - 120
+    assert notify.TIKTOK_BUDGET + after_budget <= job_limit - 120
 
 
 class FakeSocket:
@@ -1917,17 +2291,17 @@ def test_uploads_reach_discord_byte_for_byte(monkeypatch):
         return Answer(b'{"id": "1"}')
     monkeypatch.setattr(notify.urllib.request, "urlopen", urlopen)
     payload = {"components": [], "attachments": [{"id": 0, "filename": "cover.jpg"}], "note": "ünïcode ✨"}
-    files = [("cover.jpg", JPEG), ("avatar.png", PNG)]
+    files = [("cover.jpg", JPEG), ("other.png", PNG)]
     assert notify.http("POST", "https://discord.com/api/webhooks/1/x?wait=true", json_body=payload, files=files) == {"id": "1"}
     [request] = sent
     fields = parse_multipart(request.data, request.get_header("Content-type"))
     assert json.loads(fields["payload_json"].data) == payload and fields["payload_json"].type == "application/json"
     assert [(name, field.filename, field.type, field.data) for name, field in fields.items() if name != "payload_json"] == [
-        ("files[0]", "cover.jpg", "image/jpeg", JPEG), ("files[1]", "avatar.png", "image/png", PNG)]
+        ("files[0]", "cover.jpg", "image/jpeg", JPEG), ("files[1]", "other.png", "image/png", PNG)]
     # and a standard parser reads it the same way
     form = email.parser.BytesParser(policy=email.policy.HTTP).parsebytes(
         b"Content-Type: " + request.get_header("Content-type").encode() + b"\r\n\r\n" + request.data)
-    assert [part.get_filename() for part in form.iter_parts()] == [None, "cover.jpg", "avatar.png"]
+    assert [part.get_filename() for part in form.iter_parts()] == [None, "cover.jpg", "other.png"]
 
 
 def test_the_upload_boundary_never_occurs_inside_a_file(monkeypatch):
@@ -2203,9 +2577,8 @@ def test_main_finds_new_tiktoks_through_the_embed(repo, apis, monkeypatch):
     [post] = webhook_posts(apis, 2)
     assert card(post).texts == [heading("Beagle Mommy", profile=f"{apis.base}/@beaglemommy"), f"caption of {second}",
                                 f"-# ▶️ 9 views · <t:{int(second) >> 32}:R>"]
-    # TikTok's image servers don't answer in this test, so the pictures are linked instead of uploaded
+    # TikTok's image servers don't answer in this test, so the cover is linked instead of uploaded
     assert card(post).cover == f"https://p16-sign.tiktokcdn.com/{second}.image?x-expires=1"
-    assert card(post).avatar == "https://p16-sign.tiktokcdn.com/beagle.jpeg"
     assert button_url(post) == f"https://www.tiktok.com/@beaglemommy/video/{second}"
     assert post["username"] == "Lil Nao" and post["allowed_mentions"] == {"parse": []}
     [followed] = json.loads((repo / "state.json").read_text(encoding="utf-8"))["tiktok"]["beaglemommy"]["posted"]
@@ -2654,49 +3027,64 @@ def test_the_real_entry_point_in_a_new_process(tmp_path, argv, env, code, says, 
     assert saved == real_check  # only the real check writes state.json
 
 
-def test_send_test_uploads_the_pictures_and_checks_they_survive_an_update(runner, repo, apis, images, capsys):
+def test_send_test_uploads_the_cover_and_checks_it_survives_an_update(runner, repo, apis, images, capsys):
     newest = recent_id(5, 2)
+    cover = f"https://p16-sign.tiktokcdn.com/{newest}.image?x-expires=1"
     apis.tiktok.embed = [newest]
     apis.tiktok.user = {"nickname": "Beagle", "avatarThumbUrl": "https://p16-sign.tiktokcdn.com/beagle.jpeg"}
-    images.images = {f"https://p16-sign.tiktokcdn.com/{newest}.image?x-expires=1": (JPEG, "jpg"),
-                     "https://p16-sign.tiktokcdn.com/beagle.jpeg": (PNG, "png")}
+    images.images = {cover: (JPEG, "jpg"), "https://p16-sign.tiktokcdn.com/beagle.jpeg": (PNG, "png")}
     assert notify.send_test("", "beaglemommy", wait=0) == 0
     [post] = webhook_posts(apis, 3)
-    assert (card(post).cover, card(post).avatar) == ("attachment://cover.jpg", "attachment://avatar.png")
-    assert post["attachments"] == [{"id": 0, "filename": "cover.jpg"}, {"id": 1, "filename": "avatar.png"}]
-    assert apis.discord.uploads == [[("cover.jpg", "image/jpeg", JPEG), ("avatar.png", "image/png", PNG)]]  # intact
+    assert card(post).cover == "attachment://cover.jpg" and post["attachments"] == [{"id": 0, "filename": "cover.jpg"}]
+    assert apis.discord.uploads == [[("cover.jpg", "image/jpeg", JPEG)]]  # intact
+    assert images.asked == [cover]  # the profile picture isn't even downloaded
     [update] = [json.loads(call[2]) for call in apis.calls if call[0] == "PATCH"]
-    assert update["attachments"] == [{"id": "550", "filename": "cover.jpg"},  # kept as they are, not uploaded again
-                                     {"id": "551", "filename": "avatar.png"}]
-    assert (card(update).cover, card(update).avatar) == ("attachment://cover.jpg", "attachment://avatar.png")
-    assert apis.discord.uploads == [[("cover.jpg", "image/jpeg", JPEG), ("avatar.png", "image/png", PNG)]]
+    assert update["attachments"] == [{"id": "550", "filename": "cover.jpg"}]  # kept as it is, not uploaded again
+    assert card(update).cover == "attachment://cover.jpg"
+    assert apis.discord.uploads == [[("cover.jpg", "image/jpeg", JPEG)]]
     out = capsys.readouterr().out
-    assert "as a card with cover.jpg, avatar.png uploaded" in out and "::warning::" not in out
-    assert "after an update, cover.jpg still shows" in out and "after an update, avatar.png still shows" in out
+    assert "as a card with cover.jpg uploaded" in out and "::warning::" not in out
+    assert "after an update, cover.jpg still shows" in out
+
+
+def test_send_test_checks_a_trimmed_cover_the_same_way(runner, repo, apis, images, pillow, capsys):
+    newest = recent_id(5, 2)
+    cover = f"https://p16-sign.tiktokcdn.com/{newest}.image?x-expires=1"
+    apis.tiktok.embed = [newest]
+    images.images = {cover: (letterboxed(quality=80), "jpg")}
+    assert notify.send_test("", "beaglemommy", wait=0) == 0
+    [post] = webhook_posts(apis, 3)
+    assert card(post).cover == "attachment://cover.png" and post["attachments"] == [{"id": 0, "filename": "cover.png"}]
+    [[(name, kind, uploaded)]] = apis.discord.uploads
+    assert (name, kind, picture_of(uploaded).width) == ("cover.png", "image/png", 540)
+    assert picture_of(uploaded).height < 400  # the bars are gone
+    [update] = [json.loads(call[2]) for call in apis.calls if call[0] == "PATCH"]
+    assert update["attachments"] == [{"id": "550", "filename": "cover.png"}] and card(update).cover == "attachment://cover.png"
+    out = capsys.readouterr().out
+    assert "trimmed the black bars off the cover (540x960 -> 540x" in out and "::warning::" not in out
+    assert "as a card with cover.png uploaded" in out and "after an update, cover.png still shows" in out
 
 
 @pytest.mark.parametrize("trouble, error", [
-    ("download", "the cover and the profile picture didn't end up as uploaded files"),  # TikTok's servers refuse
-    ("refuse_uploads", "the cover and the profile picture didn't end up as uploaded files"),
-    ("hide_ids", "the cover and the profile picture didn't end up as uploaded files"),
+    ("download", "the cover didn't end up as an uploaded file"),  # TikTok's server refuses
+    ("refuse_uploads", "the cover didn't end up as an uploaded file"),
+    ("hide_ids", "the cover didn't end up as an uploaded file"),
     ("refuse_cards", "Discord refused the card"),
 ])
-def test_send_test_fails_unless_the_pictures_are_uploaded(runner, repo, apis, images, capsys, trouble, error):
-    """The test run is the one check against the real Discord: it passes only if real posts would keep their pictures."""
+def test_send_test_fails_unless_the_cover_is_uploaded(runner, repo, apis, images, capsys, trouble, error):
+    """The test run is the one check against the real Discord: it passes only if real posts would keep their cover."""
     newest = recent_id(5, 2)
     apis.tiktok.embed = [newest]
-    apis.tiktok.user = {"nickname": "Beagle", "avatarThumbUrl": "https://p16-sign.tiktokcdn.com/beagle.jpeg"}
     if trouble != "download":
-        images.images = {f"https://p16-sign.tiktokcdn.com/{newest}.image?x-expires=1": (JPEG, "jpg"),
-                         "https://p16-sign.tiktokcdn.com/beagle.jpeg": (PNG, "png")}
+        images.images = {f"https://p16-sign.tiktokcdn.com/{newest}.image?x-expires=1": (JPEG, "jpg")}
         setattr(apis.discord, trouble, True)
     assert notify.send_test("", "beaglemommy", wait=0) == 1
     out = capsys.readouterr().out
     assert f"::error::Lil Nao: {error}" in out and "::warning::" in out  # and the warning above says why
-    assert not [call for call in apis.calls if call[0] == "PATCH"]  # no update: it could remove the pictures
+    assert not [call for call in apis.calls if call[0] == "PATCH"]  # no update: it could remove the cover
 
 
-def test_send_test_fails_when_an_update_loses_the_pictures(runner, repo, apis, images, capsys):
+def test_send_test_fails_when_an_update_loses_the_cover(runner, repo, apis, images, capsys):
     newest = recent_id(5, 2)
     apis.tiktok.embed = [newest]
     images.images = {f"https://p16-sign.tiktokcdn.com/{newest}.image?x-expires=1": (JPEG, "jpg")}
@@ -2705,19 +3093,20 @@ def test_send_test_fails_when_an_update_loses_the_pictures(runner, repo, apis, i
     assert "after an update, cover.jpg NO LONGER SHOWS" in capsys.readouterr().out
 
 
-def test_send_test_says_which_picture_tiktok_gave_it_nothing_to_check_with(runner, repo, apis, images, capsys):
-    """A green run is no proof that profile pictures are uploaded if TikTok listed none for the test post."""
-    newest = recent_id(5, 2)
-    apis.tiktok.embed = [newest]  # this embed lists no profile picture
-    images.images = {f"https://p16-sign.tiktokcdn.com/{newest}.image?x-expires=1": (JPEG, "jpg")}
+def test_send_test_says_when_tiktok_gave_it_no_cover_to_check(runner, repo, apis, images, capsys, monkeypatch):
+    """A green run is no proof that covers are uploaded if TikTok listed none for the test post."""
+    listed = notify.tiktok_embed_videos
+    monkeypatch.setattr(notify, "tiktok_embed_videos",
+                        lambda handle: [{**video, "cover": ""} for video in listed(handle)])
+    apis.tiktok.embed = [recent_id(5, 2)]
     assert notify.send_test("", "beaglemommy", wait=0) == 0
     out = capsys.readouterr().out
-    assert "::warning::Lil Nao: TikTok listed no profile picture for this video, so uploading it wasn't checked" in out
-    assert "after an update, cover.jpg still shows" in out
+    assert "::warning::Lil Nao: TikTok listed no cover for this video, so uploading one wasn't checked" in out
+    assert "::error::" not in out and len([call for call in apis.calls if call[0] == "PATCH"]) == 1  # still updated
 
 
 def test_a_test_run_on_a_pc_says_the_upload_check_needs_githubs_runner(repo, apis, monkeypatch, capsys):
-    """A PC never downloads the pictures, so its test post links them: that is no reason to report a failure."""
+    """A PC never downloads the cover, so its test post links it: that is no reason to report a failure."""
     monkeypatch.setattr(notify, "fetch_image", REAL_FETCH_IMAGE)  # the real one: it never downloads on a PC
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     monkeypatch.delenv("RUNNER_ENVIRONMENT", raising=False)
@@ -2726,10 +3115,16 @@ def test_a_test_run_on_a_pc_says_the_upload_check_needs_githubs_runner(repo, api
     apis.tiktok.user = {"nickname": "Beagle", "avatarThumbUrl": "https://p16-sign.tiktokcdn.com/beagle.jpeg"}
     assert notify.send_test("", "beaglemommy", wait=0) == 0
     out = capsys.readouterr().out
-    assert "Pictures are only uploaded on GitHub's runner" in out and "::error::" not in out
+    assert "Covers are only uploaded on GitHub's runner" in out and "::error::" not in out
     [post] = webhook_posts(apis, 3)
-    assert card(post).avatar == "https://p16-sign.tiktokcdn.com/beagle.jpeg" and apis.discord.uploads == []
+    assert card(post).cover == f"https://p16-sign.tiktokcdn.com/{newest}.image?x-expires=1"
+    assert apis.discord.uploads == []
     assert not [call for call in apis.calls if call[0] == "PATCH"]
+    listed = notify.tiktok_embed_videos  # and without a cover, it doesn't claim to have linked one
+    monkeypatch.setattr(notify, "tiktok_embed_videos", lambda handle: [{**video, "cover": ""} for video in listed(handle)])
+    assert notify.send_test("", "beaglemommy", wait=0) == 0
+    out = capsys.readouterr().out
+    assert "as a card without a cover: TikTok listed none for this video" in out and "linked" not in out
 
 
 def test_send_test_keeps_trying_to_end_the_sample(repo, apis, monkeypatch):

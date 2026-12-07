@@ -8,7 +8,7 @@ checking and posts through Discord webhooks:
 
 | Lil Kifu, while live | Lil Kifu, after the stream | Lil Nao |
 |---|---|---|
-| **CarolinaWWM** is live on Twitch!<br>stream title, game, profile picture, live preview, `Watch Stream` button | **CarolinaWWM** was live. The stream has ended.<br>"Stream ended" with the time it ended | **BeagleMommy uploaded a new TikTok!**<br>a card with the creator's TikTok name and profile picture, the caption, a large cover, the view count and how long ago it was uploaded, `View on TikTok` button linking to the video |
+| **CarolinaWWM** is live on Twitch!<br>stream title, game, profile picture, live preview, `Watch Stream` button | **CarolinaWWM** was live. The stream has ended.<br>"Stream ended" with the time it ended | **BeagleMommy uploaded a new TikTok!**<br>a card with the creator's TikTok name, the caption, a large cover (black bars trimmed off where that shows it larger), the view count and how long ago it was uploaded, `View on TikTok` button linking to the video |
 
 ## Admin commands in Discord
 
@@ -78,9 +78,8 @@ Twitch's Watch Stream button.
 pings nobody. Fill in a Twitch streamer, a TikTok account or both; with neither, nothing is posted.
 - For a Twitch streamer, a live notification. It turns into "ended" after a minute.
 - For a TikTok account, its latest upload. The card is updated once, the way view counts are. The
-  run fails unless the cover and the profile picture were uploaded and are still there after the
-  update. If TikTok lists no cover or no profile picture for that video, the run warns that it
-  couldn't check that one.
+  run fails unless the cover was uploaded and is still there after the update. If TikTok lists no
+  cover for that video, the run warns that it couldn't check that.
 
 By default the samples go to a private test channel. To set that up, create a webhook in a channel
 only you can see and add its URL as the secret `DISCORD_TEST_WEBHOOK_URL`. If that secret is missing,
@@ -98,16 +97,24 @@ real checks never hear of it.
 - **TikTok:** about every 15 minutes Lil Nao reads each account's recent videos from TikTok's
   creator-profile embed, the card websites show when they embed a creator (up to three pinned posts
   and about the ten newest).
-  - A post is a card in Discord's newer message layout. It shows the creator's TikTok name and
-    profile picture, the caption (long ones are shortened), the cover as large as Discord shows
-    pictures, the view count and how long ago the video was uploaded, with a link to the video. The
-    view count is updated 1, 3, 6 and 24 hours after posting. TikTok's embeds don't include likes
-    and comments.
-  - The cover and the profile picture are uploaded with the post, because TikTok's links to them
-    stop working after about two days. GitHub's runner downloads them from TikTok's own image
-    servers only, keeps them in memory and uploads them to Discord; nothing else stores them. If a
-    download fails or takes too long, the card links that picture instead. If Discord refuses the
-    card, the post is a plain embed.
+  - A post is a card in Discord's newer message layout. It shows the creator's TikTok name, the
+    caption (long ones are shortened, and a caption of only hashtags is small and grey), the cover
+    as large as Discord shows pictures, the view count and how long ago the video was uploaded,
+    with a link to the video. The view count is updated 1, 3, 6 and 24 hours after posting.
+    TikTok's embeds don't include likes and comments.
+  - The cover is uploaded with the post, because TikTok's links to covers stop working after about
+    two days. GitHub's runner downloads it from TikTok's own image servers only, keeps it in memory
+    and uploads it to Discord; nothing else stores it. If the download fails or takes too long, the
+    card links the cover instead. If Discord refuses the card, the post is a plain embed.
+  - A wide clip in a tall video comes with black bars above and below it. Before uploading the
+    cover, the runner trims those bars off, so that Discord shows the clip larger, and uploads it as
+    a PNG. It trims only a pair of bars of the same black at the top and the bottom, and only when
+    the picture then shows clearly larger; anything else keeps the cover as it is, and so does
+    trimming that takes over 10 seconds or starts after the check's time budget. The trimming uses
+    Pillow, which the runner installs in each run that needs it: only the version that
+    [`requirements-covers.txt`](requirements-covers.txt) names, as a ready-made package that
+    matches one of its hashes. If installing it fails, covers keep their bars. To update Pillow,
+    change the version there and replace the hashes with those of the new version's files.
   - Only the account's own public videos count, and a video more than two days old is never
     announced as new (pinned posts are usually old ones). It posts at most 3 videos per check.
   - The embed's data isn't a documented API. If it can't be read, Lil Nao counts videos instead (see
@@ -157,11 +164,12 @@ For test posts from a PC, put the secrets in a `.env` file next to `notify.py`, 
 line. Add `DISCORD_TEST_WEBHOOK_URL` and `TEST_TWITCH`, `TEST_TIKTOK` or both, then run
 `python notify.py --test`. It posts the same samples as **Test notifications**, in the private test
 channel unless `.env` also has `TEST_CHANNEL=The real channels`, and saves nothing. A local run never
-downloads covers or profile pictures; its TikTok cards link them.
+downloads covers; its TikTok cards link them.
 
 `python notify.py` alone is the real check that GitHub runs, and it posts in the real channels. Don't
 run it on a PC with Lil Kifu's and Lil Nao's webhooks. The PC's `state.json` doesn't know what GitHub
 posted, and GitHub never hears what the PC posts, so posts would come twice. It refuses to run while
 `.env` has a `TEST_TWITCH`, `TEST_TIKTOK`, `TEST_CHANNEL`, `SAY_TEXT` or `SAY_AS` line.
 
-Run the tests with `python -m pytest`; they need only pytest and never download anything.
+Run the tests with `python -m pytest`. They need pytest and never download anything. The tests that
+trim covers also need Pillow, and are skipped without it.

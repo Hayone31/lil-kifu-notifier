@@ -7,17 +7,21 @@ seen is remembered in state.json, which the workflow commits back whenever it ch
 
 Needs TWITCH_CLIENT_ID, TWITCH_CLIENT_SECRET, DISCORD_WEBHOOK_URL and, for TikTok,
 DISCORD_TIKTOK_WEBHOOK_URL in the environment (repository secrets on GitHub, or a .env file next
-to this script for local test runs). Covers and profile pictures are only downloaded on GitHub's
-runner: a local run links them.
+to this script for local test runs). Covers are only downloaded on GitHub's runner: a local run
+links them.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
+import importlib
+import io
 import json
 import os
 import re
 import secrets
 import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -31,6 +35,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPException
 from pathlib import Path
+from types import ModuleType
 
 ROOT = Path(__file__).resolve().parent
 
@@ -63,11 +68,25 @@ KEEPALIVE = timedelta(days=25)       # commit at least this often; GitHub pauses
 UNKNOWN_WEBHOOK, UNKNOWN_MESSAGE = 10015, 10008  # Discord error codes
 CARD_FLAG = 1 << 15                  # IS_COMPONENTS_V2: a message laid out with components only, no content or embeds
 CAPTION_LIMIT = 200                  # characters of a caption a TikTok card shows; the rest is on TikTok
-# Covers and profile pictures are only ever downloaded from TikTok's own image servers, over https.
+# Covers are only ever downloaded from TikTok's own image servers, over https.
 IMAGE_HOSTS = ("tiktokcdn.com", "tiktokcdn-us.com", "tiktokcdn-eu.com")
 IMAGE_TYPES = {"jpg": "image/jpeg", "png": "image/png", "webp": "image/webp", "gif": "image/gif"}  # what Discord shows
+PILLOW_FORMATS = {"jpg": "JPEG", "png": "PNG", "webp": "WEBP"}  # the covers that are trimmed, as Pillow names them
 MAX_IMAGE_BYTES = 8 * 1024 * 1024    # a cover is a few hundred KB; Discord takes larger files, this is a safety limit
 IMAGE_TIMEOUT = 10                   # seconds an image download may take in all, redirects and slow servers included
+# A wide clip in a tall video comes with black bars above and below it. They are trimmed off the cover, so that
+# Discord shows the clip larger. Pillow does the image work: GitHub's runner doesn't have it, so it is installed
+# there in each run that needs it, the one version requirements-covers.txt names, checked by its hashes.
+PILLOW_REQUIREMENTS = ROOT / "requirements-covers.txt"
+PILLOW_TIMEOUT = 20                  # seconds installing Pillow may take (a few, usually)
+TRIM_TIMEOUT = 10                    # seconds trimming a cover may take (a tenth of one, usually)
+MAX_COVER_PIXELS = 40_000_000        # larger pictures aren't opened at all (a 4K frame has 8.3 million)
+TRIMMED_MODES = ("RGB", "L", "CMYK")  # pictures as video frames are; others (see-through, 16-bit) would lose some
+COVER_BOX = (550, 350)               # the most Discord shows a card's picture at, in CSS pixels; it never enlarges one
+MIN_GAIN = 1.25                      # bars are only trimmed if Discord then shows the picture this many times larger
+BAR_BLACK = 24                       # a bar's black, from its outer rows, is at most this (video black is 0 or 16)
+BAR_SPREAD = 3                       # each row of a bar is on average within this of the bar's black,
+BAR_SPECK, BAR_SPECKS = 12, 0.003    # and at most 0.3 % of its pixels (JPEG noise) are brighter than it by over 12
 TEST_UPDATE_WAIT = 10                # seconds before the "Test notifications" TikTok post is updated once
 TEST_WEBHOOK = "DISCORD_TEST_WEBHOOK_URL"  # "Test notifications" posts in this private channel by default
 REAL_CHANNELS = "The real channels"  # test.yml's other choice: Lil Kifu's and Lil Nao's own webhooks
@@ -240,12 +259,10 @@ def tiktok_embed_videos(handle: str) -> list[dict]:
         raise TikTokError(f"TikTok's embed data changed or reports an error ({type(e).__name__}: {e})") from None
     if page.get("isError") or str(owner).lower() != handle.lower() or not isinstance(items, list):
         raise TikTokError("TikTok's embed page reports an error, another account or no video list")
-    author = {}  # the creator's display name and profile picture, shown on each post
+    author = {}  # the creator's display name, shown on each post
     nickname = re.sub("[\u202a-\u202e\u2066-\u2069]", "", str(page["userInfo"].get("nickname") or ""))
     if nickname := " ".join(nickname.split()):  # no direction overrides: they could turn the heading around
         author["nickname"] = nickname
-    if avatar := str(page["userInfo"].get("avatarThumbUrl") or ""):
-        author["avatar"] = avatar
     videos, listed = [], set()
     for item in items:
         video_id = str(item.get("id", "")) if isinstance(item, dict) else ""
@@ -309,15 +326,15 @@ def on_github_runner() -> bool:
 
 
 def fetch_image(url: str) -> tuple[bytes, str]:
-    """Download a cover or profile picture: (the bytes, a file extension). Raises ValueError with the reason.
+    """Download a cover: (the bytes, a file extension). Raises ValueError with the reason.
 
-    Only on GitHub's runner: a run on a PC links the pictures instead. Only https links to TikTok's image
+    Only on GitHub's runner: a run on a PC links the cover instead. Only https links to TikTok's image
     servers are followed, the whole download gets IMAGE_TIMEOUT seconds, at most MAX_IMAGE_BYTES are read,
     and only complete JPEG, PNG, WebP and GIF files are taken. The image stays in memory, nothing is
     written to disk.
     """
     if not on_github_runner():
-        raise ValueError("pictures are only downloaded on GitHub's runner")
+        raise ValueError("covers are only downloaded on GitHub's runner")
     if not _tiktok_image_url(url):
         raise ValueError("it isn't on TikTok's image servers")
     answer: dict = {}
@@ -365,6 +382,140 @@ def _download_image(url: str, answer: dict) -> None:
         answer["error"] = "it was cut off"
     else:
         answer["data"] = data
+
+
+def trim_cover(data: bytes, extension: str, account: str) -> tuple[bytes, str]:
+    """The cover without the black bars above and below its picture (find_bars), as a PNG: Discord then shows
+    the picture larger, and a PNG without compressing it once more. (the bytes, a file extension)
+
+    A cover without such bars stays as it is, and so does one that is animated, very large or not a plain
+    picture (TRIMMED_MODES), one that Pillow can't open or can't be had for, and one that takes longer than
+    TRIM_TIMEOUT to trim.
+    """
+    if extension not in PILLOW_FORMATS or (pillow := load_pillow()) is None:
+        return data, extension
+    found: dict = {}
+    # Decoding has no time limit of its own: a JPEG may hold any number of passes over its picture. So the
+    # trimming runs on its own, and is given up after TRIM_TIMEOUT whatever it is doing (Pillow's decoders
+    # let the rest of the program run meanwhile).
+    worker = threading.Thread(target=_trim_cover, args=(pillow, data, PILLOW_FORMATS[extension], found), daemon=True)
+    worker.start()
+    worker.join(TRIM_TIMEOUT)
+    if worker.is_alive() or "error" in found:
+        why = "it took too long" if worker.is_alive() else found["error"]
+        warn(f"TikTok @{account}: couldn't trim the cover ({why}), so it is uploaded as it is")
+        return data, extension
+    if "kept" in found:
+        print(f"TikTok @{account}: {found['kept']}")
+        return data, extension
+    if len(found["png"]) > MAX_IMAGE_BYTES:
+        warn(f"TikTok @{account}: the trimmed cover is too big, so it is uploaded as it was")
+        return data, extension
+    print(f"TikTok @{account}: trimmed the black bars off the cover ({found['sizes']})")
+    return found["png"], "png"
+
+
+def _trim_cover(pillow: ModuleType, data: bytes, fmt: str, found: dict) -> None:
+    """trim_cover's image work, in a thread of its own. Puts into found the trimmed cover ("png" and "sizes"),
+    why the cover stays as it is ("kept"), or the name of what went wrong ("error")."""
+    try:  # opened only as what its first bytes say it is (fetch_image): Pillow reads nothing else
+        with pillow.Image.open(io.BytesIO(data), formats=(fmt,)) as opened:
+            if (opened.width * opened.height > MAX_COVER_PIXELS or getattr(opened, "is_animated", False)
+                    or opened.mode not in TRIMMED_MODES):
+                found["kept"] = "the cover is animated, very large or not a plain picture, so it isn't trimmed"
+                return
+            icc = opened.info.get("icc_profile") if opened.mode == "RGB" else None  # colours of another mode don't fit
+            picture = pillow.ImageOps.exif_transpose(opened).convert("RGB")  # its rows as Discord shows them
+        red, green, blue = picture.split()
+        brightest = pillow.ImageChops.lighter(pillow.ImageChops.lighter(red, green), blue)  # dark blue is no black
+        rows = find_bars(brightest.tobytes(), picture.width, picture.height)
+        if rows is None:
+            found["kept"] = "the cover has no black bars worth trimming"
+            return
+        trimmed = io.BytesIO()
+        picture.crop((0, rows[0], picture.width, rows[1])).save(trimmed, "PNG", icc_profile=icc)
+        found.update(png=trimmed.getvalue(),
+                     sizes=f"{picture.width}x{picture.height} -> {picture.width}x{rows[1] - rows[0]}")
+    except Exception as e:  # noqa: BLE001 - whatever Pillow makes of a picture, the cover is uploaded as it is
+        found["error"] = type(e).__name__
+
+
+def find_bars(raster: bytes, width: int, height: int) -> tuple[int, int] | None:
+    """Where a cover's picture is between black bars: its first row and the row after its last, or None.
+
+    raster is the brightest of red, green and blue of each pixel, row by row. The bars are looked for from the
+    top and from the bottom (_bar). Only a pair counts, of about the same height and the same black: one alone,
+    or one much thicker than the other, is the dark part of a picture, a night sky say. And only if Discord then
+    shows the picture at least MIN_GAIN times larger, and what is left isn't a thin strip.
+    """
+    rows = [raster[start:start + width] for start in range(0, width * height, width)]
+    top, top_black = _bar(rows[:height // 2])
+    bottom, bottom_black = _bar(rows[::-1][:height // 2])
+    kept = height - top - bottom
+    if (not top or not bottom or min(top, bottom) < 0.75 * max(top, bottom) or abs(top_black - bottom_black) > 4
+            or not kept or width > 2.5 * kept):
+        return None
+    if _shown_scale(width, kept) < MIN_GAIN * _shown_scale(width, height):
+        return None
+    return top, height - bottom
+
+
+def _bar(rows: list[bytes]) -> tuple[int, int]:
+    """How many of rows, from the first on, are a black bar, and its black: as black as the outermost rows, and
+    flat, each row within BAR_SPREAD of that on average, with hardly a pixel (BAR_SPECKS of a row, JPEG's noise)
+    brighter by more than BAR_SPECK. A row with text, a logo or a lit pixel more ends the bar.
+    """
+    outer = sorted(b"".join(rows[:4]))
+    black = outer[len(outer) // 2] if outer else 255
+    if black > BAR_BLACK:
+        return 0, black
+    speck = bytes(value > black + BAR_SPECK for value in range(256))  # 1 for each brightness that is a speck
+    count = 0
+    for row in rows:
+        if abs(sum(row) / len(row) - black) > BAR_SPREAD or row.translate(speck).count(1) > BAR_SPECKS * len(row):
+            break
+        count += 1
+    return count, black
+
+
+def _shown_scale(width: int, height: int) -> float:
+    """How much Discord shrinks a picture of this size in a card (it never enlarges one)."""
+    return min(COVER_BOX[0] / width, COVER_BOX[1] / height, 1)
+
+
+@functools.cache
+def load_pillow() -> ModuleType | None:
+    """Pillow (PIL), for trimming covers, or None.
+
+    GitHub's runner doesn't have it, so there it is installed in each run that needs it, once: the one
+    version requirements-covers.txt names, only as a ready-made wheel with one of the hashes listed there. A
+    PC never downloads covers, so it never needs Pillow and never installs it.
+    """
+    try:
+        return _import_pillow()
+    except ImportError:
+        if not on_github_runner() or not os.environ.get("RUNNER_TEMP"):
+            return None
+    try:
+        target = Path(os.environ["RUNNER_TEMP"]) / "pillow"
+        subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
+                        "--no-input", "--no-deps", "--only-binary=:all:", "--require-hashes", "--target", str(target),
+                        "-r", str(PILLOW_REQUIREMENTS)], check=True, capture_output=True, timeout=PILLOW_TIMEOUT)
+        sys.path.append(str(target))
+        importlib.invalidate_caches()
+        return _import_pillow()
+    except (OSError, subprocess.SubprocessError, ImportError) as e:
+        said = [line.strip() for line in (getattr(e, "stderr", None) or b"").decode("utf-8", "replace").splitlines()]
+        # pip's reason is its first ERROR line: a hash that doesn't match is followed by the hashes themselves
+        reason = next((line for line in said if line.startswith("ERROR:")), next(filter(None, reversed(said)), ""))
+        warn(f"Lil Nao: couldn't install Pillow ({_cut(reason, 200) or type(e).__name__}), so covers keep their "
+             "black bars")
+        return None
+
+
+def _import_pillow() -> ModuleType:
+    import PIL.Image, PIL.ImageChops, PIL.ImageOps  # noqa: E401
+    return PIL
 
 
 class Webhook:
@@ -679,10 +830,10 @@ def compact(number: int) -> str:
     raise AssertionError("unreachable")
 
 
-def tiktok_card(config: TikTokConfig, account: str, video: dict, cover: str = "", avatar: str = "") -> dict:
-    """A new video as a card (Discord's Components V2): who posted it with their profile picture, the
-    caption, the cover as large as Discord shows images, the counts, how long ago it was uploaded and a
-    button. cover and avatar are links or attachment://<file> for uploaded copies; "" leaves them out.
+def tiktok_card(config: TikTokConfig, account: str, video: dict, cover: str = "") -> dict:
+    """A new video as a card (Discord's Components V2): who posted it, the caption, the cover as large as
+    Discord shows images, the counts, how long ago it was uploaded and a button. cover is a link or
+    attachment://<file> for an uploaded copy; "" leaves it out.
     """
     name = _cut(video.get("nickname") or account, 64)  # the TikTok display name; the account is written under it
     title = escape_text(f"{name} uploaded a new TikTok!").replace("://", ":\\/\\/")  # a name never becomes a link
@@ -697,13 +848,12 @@ def tiktok_card(config: TikTokConfig, account: str, video: dict, cover: str = ""
         who = f"@[{account}]({profile})"
     else:
         who = f"[@{account}]({profile})"
-    texts = [{"type": 10, "content": f"## {title}\n-# {who}"}]
-    if caption := _card_caption(video.get("caption")):
-        texts.append({"type": 10, "content": caption})
-    parts = texts
-    if avatar:
-        parts = [{"type": 9, "components": texts,
-                  "accessory": {"type": 11, "media": {"url": avatar}, "description": f"{name}'s profile picture"}}]
+    parts = [{"type": 10, "content": f"## {title}\n-# {who}"}]
+    caption = str(video.get("caption") or "")
+    if (tags := caption.split()) and all(len(tag) > 1 and tag.startswith("#") for tag in tags):
+        parts.append({"type": 10, "content": "-# " + _card_caption(" ".join(tags))})  # only hashtags: small, grey
+    elif caption := _card_caption(caption):
+        parts.append({"type": 10, "content": caption})
     if cover:
         parts.append({"type": 12, "items": [{"media": {"url": cover}, "description": f"Cover of {name}'s new TikTok"}]})
     if footer := _card_footer(video):
@@ -722,13 +872,12 @@ def tiktok_card(config: TikTokConfig, account: str, video: dict, cover: str = ""
 
 
 def tiktok_card_update(config: TikTokConfig, account: str, video: dict, post: dict) -> dict:
-    """The card of a posted video with fresh counts. Uploaded pictures are kept: Discord removes the files an
-    edit doesn't list. The others get a fresh link (TikTok's links expire after about two days)."""
-    media = {kind: video.get(kind) or "" for kind in ("cover", "avatar")}
+    """The card of a posted video with fresh counts. An uploaded cover is kept: Discord removes the files an
+    edit doesn't list. A linked one gets a fresh link (TikTok's links expire after about two days)."""
     files = post.get("files") or {}
-    for filename in files:
-        media[filename.split(".", 1)[0]] = f"attachment://{filename}"
-    payload = tiktok_card(replace(config, name="", avatar_url=""), account, video, **media)  # an edit can't rename
+    uploaded = next((name for name in files if name.startswith("cover.")), "")  # by name: state.json sorts them
+    cover = f"attachment://{uploaded}" if uploaded else video.get("cover") or ""
+    payload = tiktok_card(replace(config, name="", avatar_url=""), account, video, cover)  # an edit can't rename
     payload["allowed_mentions"] = {"parse": []}  # an update never notifies anyone
     if files:  # attachment://<file> on an edit is found by the filename listed here, next to the id
         payload["attachments"] = [{"id": file_id, "filename": filename} for filename, file_id in files.items()]
@@ -929,35 +1078,37 @@ def tiktok_videos(api: str, handle: str) -> list[dict] | None:
 
 
 def post_tiktok_video(config: TikTokConfig, webhook: Webhook, account: str, video: dict, *,
-                      download: bool = True) -> dict:
+                      deadline: float | None = None) -> dict:
     """Post a new video. Returns what updating its counts later needs: the message id, and for a card
-    its layout and the ids of the uploaded files. "follow": False means it must not be updated.
+    its layout and the id of the uploaded cover. "follow": False means it must not be updated.
 
-    The card goes out with copies of the cover and profile picture uploaded to Discord (TikTok's links
-    expire after about two days, an uploaded file doesn't). If Discord refuses that, the card is sent
-    with links instead, and if it refuses the card too, the post is a plain embed. A refusal (400, 413,
+    The card goes out with a copy of the cover uploaded to Discord (TikTok's links expire after about two
+    days, an uploaded file doesn't), without its black bars (trim_cover). If Discord refuses that, the card
+    links the cover instead, and if it refuses the card too, the post is a plain embed. A refusal (400, 413,
     415) means nothing was posted, so trying again is safe; any other error is raised as before.
-    Without download (no time left), the pictures are linked.
+    Past deadline (time.monotonic()) the cover is linked, and one downloaded only by then isn't trimmed:
+    trimming may install Pillow first, and the whole job has a time limit (TIKTOK_BUDGET).
     """
-    files, media = [], {"cover": video.get("cover") or "", "avatar": video.get("avatar") or ""}
-    if not download and any(media.values()):
-        warn(f"TikTok @{account}: no time left to download the pictures, so they are linked instead")
-    for kind, what in (("cover", "cover"), ("avatar", "profile picture")):
-        if not media[kind] or not download:
-            continue
+    files, cover = [], video.get("cover") or ""
+    if cover and deadline is not None and time.monotonic() >= deadline:
+        warn(f"TikTok @{account}: no time left to download the cover, so it is linked instead")
+    elif cover:
         try:
-            data, extension = fetch_image(media[kind])
+            data, extension = fetch_image(cover)
         except ValueError as e:
-            warn(f"TikTok @{account}: couldn't download the {what} ({e}), so it is linked instead")
-            continue
-        files.append((f"{kind}.{extension}", data))
+            warn(f"TikTok @{account}: couldn't download the cover ({e}), so it is linked instead")
+        else:
+            if deadline is None or time.monotonic() < deadline:
+                data, extension = trim_cover(data, extension, account)
+            else:
+                print(f"TikTok @{account}: no time left to trim the cover, so it is uploaded as it is")
+            files.append((f"cover.{extension}", data))
     tries = []
     if files:
-        card = tiktok_card(config, account, video,
-                           **{**media, **{name.split(".", 1)[0]: f"attachment://{name}" for name, _ in files}})
-        card["attachments"] = [{"id": number, "filename": name} for number, (name, _) in enumerate(files)]
+        card = tiktok_card(config, account, video, f"attachment://{files[0][0]}")
+        card["attachments"] = [{"id": 0, "filename": files[0][0]}]
         tries.append(("card", card, files))
-    tries.append(("card", tiktok_card(config, account, video, **media), None))
+    tries.append(("card", tiktok_card(config, account, video, cover), None))
     tries.append(("embed", tiktok_video_message(config, account, video), None))
     for number, (layout, payload, upload) in enumerate(tries):
         try:
@@ -965,8 +1116,8 @@ def post_tiktok_video(config: TikTokConfig, webhook: Webhook, account: str, vide
         except HttpError as e:
             if e.status not in (400, 413, 415) or number == len(tries) - 1:
                 raise
-            warn(f"TikTok @{account}: Discord refused the {'uploaded pictures' if upload else 'card'} ({e}); "
-                 f"posting {'with links' if upload else 'a plain embed'} instead")
+            warn(f"TikTok @{account}: Discord refused the {'uploaded cover' if upload else 'card'} ({e}); "
+                 f"posting {'with a link to it' if upload else 'a plain embed'} instead")
             continue
         posted = {"message_id": str(message["id"])}
         if layout == "card":
@@ -979,7 +1130,7 @@ def post_tiktok_video(config: TikTokConfig, webhook: Webhook, account: str, vide
                 posted["files"] = {}
             if lost := [name for name in names if name not in posted["files"]]:
                 warn(f"TikTok @{account}: Discord's answer doesn't show where {', '.join(lost)} went, so this "
-                     "post's counts won't be updated (an update would remove the pictures)")
+                     "post's counts won't be updated (an update would remove the cover)")
                 posted["follow"] = False
         return posted
     raise AssertionError("unreachable")
@@ -1027,7 +1178,7 @@ def announce_videos(config: TikTokConfig, entry: dict, account: str, videos: lis
     details(video) fills in what the list lacks; it returns None for a video that turns out to
     belong to another account. With now, a video older than MAX_NEW_AGE is never new (a pinned old
     one, say), and posts with counts are remembered so refresh_tiktok_stats can update them later.
-    Past deadline (time.monotonic()), the pictures are linked instead of downloaded.
+    Past deadline (time.monotonic()), covers are linked instead of downloaded (post_tiktok_video).
     """
     entry.pop("video_count", None)  # if this source goes away, counting starts fresh instead of re-announcing
     counting_since = entry.pop("counting_since", None)
@@ -1074,9 +1225,8 @@ def announce_videos(config: TikTokConfig, entry: dict, account: str, videos: lis
             oldest_chosen = min(video.get("created") or 0 for video in chosen)
             unsettled -= {video["id"] for video in new if (video.get("created") or 0) < oldest_chosen}
         for video in reversed(chosen):  # oldest first, so the channel reads in upload order
-            download = deadline is None or time.monotonic() < deadline
             try:
-                posted = post_tiktok_video(config, webhook, account, video, download=download)
+                posted = post_tiktok_video(config, webhook, account, video, deadline=deadline)
             except HttpError as e:
                 _raise_if_webhook_gone(e, webhook)
                 warn(f"TikTok @{account}: {e} (trying again later)")
@@ -1098,7 +1248,7 @@ def announce_videos(config: TikTokConfig, entry: dict, account: str, videos: lis
 
 def refresh_tiktok_stats(config: TikTokConfig, entry: dict, account: str, videos: list[dict], webhook: Webhook,
                          now: datetime, details) -> None:
-    """Update the counts (and expiring picture links) of recent posts 1, 3, 6 and 24 hours after posting."""
+    """Update the counts (and expiring cover links) of recent posts 1, 3, 6 and 24 hours after posting."""
     listed = {video["id"]: video for video in videos}
     following = []
     for post in entry.get("posted", []):
@@ -1155,7 +1305,7 @@ def check_tiktok(config: TikTokConfig, state: dict, webhook: Webhook, now: datet
     """Announce new TikTok posts. Accounts are looked at about every TIKTOK_EVERY minutes.
 
     New videos come from TikTok's creator-profile embed, so each post is a card with the creator's
-    name and picture, the caption, the cover, views, upload time and a direct link. Accounts
+    name, the caption, the cover, views, upload time and a direct link. Accounts
     connected to TikTok's official API (optional, through the panel Worker) use that instead.
     If neither works, the video count on the public
     profile page still tells that something new was uploaded, and after ALARM_AFTER of nothing but
@@ -1459,7 +1609,7 @@ def send_test(twitch_name: str, tiktok_name: str, wait: float = 60, channel: str
     The Twitch one uses the streamer's real profile, last title and game, and turns into "ended"
     after `wait` seconds so nobody takes it for a stream that is on right now. The TikTok one is
     the account's latest upload, posted the way real ones are and then updated once, the way view
-    counts are, to check that its pictures stay. Nothing is saved, so the real checks are not affected.
+    counts are, to check that its cover stays. Nothing is saved, so the real checks are not affected.
 
     Both go to the private test channel (DISCORD_TEST_WEBHOOK_URL) unless channel is REAL_CHANNELS. If
     that channel can't be used, nothing is posted: never the real channels instead.
@@ -1596,23 +1746,22 @@ def _test_tiktok(config: Config, name: str, secret: str) -> int:
         print(f"::error::Lil Nao: Discord refused the card (the warnings above say why), so the test post of "
               f"@{handle} is a plain embed")
         return 1
-    if not on_github_runner():  # a PC links the pictures: uploading them is tried and checked on GitHub only
-        print(f"Lil Nao: posted the latest TikTok of @{handle} as a test, as a card with linked pictures. Pictures "
-              "are only uploaded on GitHub's runner, so run Actions > Test notifications to check the uploads")
+    if not on_github_runner():  # a PC links the cover: uploading it is tried and checked on GitHub only
+        print(f"Lil Nao: posted the latest TikTok of @{handle} as a test, as a card "
+              + ("with a linked cover. Covers are only uploaded on GitHub's runner, so run Actions > Test "
+                 "notifications to check the upload" if newest.get("cover") else
+                 "without a cover: TikTok listed none for this video"))
         return 0
     files = posted.get("files") or {}
     print(f"Lil Nao: posted the latest TikTok of @{handle} as a test, as a card"
           + (f" with {', '.join(files)} uploaded" if files else ""))
-    if unlisted := [what for kind, what in (("cover", "cover"), ("avatar", "profile picture")) if not newest.get(kind)]:
-        warn(f"Lil Nao: TikTok listed no {' and no '.join(unlisted)} for this video, so uploading "
-             f"{'it' if len(unlisted) == 1 else 'them'} wasn't checked")
-    uploaded = {filename.split(".", 1)[0] for filename in files}
-    if missing := [what for kind, what in (("cover", "cover"), ("avatar", "profile picture"))
-                   if newest.get(kind) and kind not in uploaded]:
-        print(f"::error::Lil Nao: the {' and the '.join(missing)} didn't end up as uploaded files (the warnings "
-              "above say why), so posts would show TikTok's links, which stop working after about two days")
+    if not newest.get("cover"):
+        warn("Lil Nao: TikTok listed no cover for this video, so uploading one wasn't checked")
+    elif not files:
+        print("::error::Lil Nao: the cover didn't end up as an uploaded file (the warnings above say why), so posts "
+              "would show TikTok's link, which stops working after about two days")
         return 1
-    time.sleep(TEST_UPDATE_WAIT)  # then updated once, the way view counts are, to check that the pictures stay
+    time.sleep(TEST_UPDATE_WAIT)  # then updated once, the way view counts are, to check that the cover stays
     message = webhook.edit(posted["message_id"], tiktok_card_update(tiktok, label, newest, posted)) or {}
     shown = _shown_files(message, list(files))
     for filename in files:
