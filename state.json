@@ -168,9 +168,9 @@
           "layout": "card",
           "message_id": "1580600215420014774",
           "posted_at": "2026-12-10T15:00:50+00:00",
-          "refreshes": 1,
+          "refreshes": 2,
           "stats": {
-            "views": 43
+            "views": 83
           }
         }
       ],
@@ -221,21 +221,6 @@
       ]
     },
     "wanping05": {
-      "posted": [
-        {
-          "files": {
-            "cover.jpg": "1580283102784262287"
-          },
-          "id": "7717362413149932839",
-          "layout": "card",
-          "message_id": "1580283103052828782",
-          "posted_at": "2026-12-09T18:00:16+00:00",
-          "refreshes": 4,
-          "stats": {
-            "views": 310
-          }
-        }
-      ],
       "seen": [
         "7717362413149932839",
         "7717014277957176615",
@@ -320,9 +305,9 @@
           "layout": "card",
           "message_id": "1580554992765636628",
           "posted_at": "2026-12-10T12:00:55+00:00",
-          "refreshes": 2,
+          "refreshes": 3,
           "stats": {
-            "views": 188
+            "views": 234
           }
         }
       ],
