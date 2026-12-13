@@ -1,22 +1,8 @@
 {
   "keepalive": "2026-11-20T14:11:05+00:00",
-  "streams": {
-    "500655550": {
-      "game": "Warframe",
-      "login": "itsishii",
-      "message_id": "1581669657759449121",
-      "misses": 1,
-      "missing_since": "2026-12-13T15:10:33+00:00",
-      "name": "itsIshii",
-      "profile": "https://static-cdn.jtvnw.net/jtv_user_pictures/24238ece-39b6-4106-bbca-5d5ba5c31b99-profile_image-300x300.png",
-      "started_at": "2026-12-13T13:48:05Z",
-      "stream_id": "319600420199",
-      "title": "Gam"
-    }
-  },
+  "streams": {},
   "tiktok": {
     "arvyss00": {
-      "counting_since": "2026-12-13T15:00:46+00:00",
       "seen": [
         "7718034245838523681",
         "7717020374063516961",
@@ -49,8 +35,7 @@
         "7675087131571801377",
         "7673609096632732961",
         "7673265584687156512"
-      ],
-      "video_count": 95
+      ]
     },
     "astral_dew": {
       "seen": [
