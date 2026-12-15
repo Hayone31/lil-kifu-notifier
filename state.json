@@ -155,9 +155,11 @@
       ]
     },
     "fonok.ur": {
+      "counting_since": "2026-12-15T13:16:43+00:00",
       "seen": [
         "7714533169923443969"
-      ]
+      ],
+      "video_count": 1
     },
     "renaissance.guild": {
       "seen": [
@@ -301,19 +303,6 @@
     },
     "wwm_eldravn": {
       "posted": [
-        {
-          "files": {
-            "cover.jpg": "1582019690237001818"
-          },
-          "id": "7719132896396643617",
-          "layout": "card",
-          "message_id": "1582019690450915589",
-          "posted_at": "2026-12-14T13:01:04+00:00",
-          "refreshes": 4,
-          "stats": {
-            "views": 271
-          }
-        },
         {
           "files": {
             "cover.jpg": "1582363200652058716"
