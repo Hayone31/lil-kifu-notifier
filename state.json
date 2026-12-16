@@ -118,9 +118,7 @@
       ]
     },
     "delvankia": {
-      "counting_since": "2026-12-16T13:46:22+00:00",
-      "seen": [],
-      "video_count": 0
+      "seen": []
     },
     "dulceteaa": {
       "seen": [
@@ -296,9 +294,9 @@
           "layout": "card",
           "message_id": "1582710487848587485",
           "posted_at": "2026-12-16T10:46:05+00:00",
-          "refreshes": 1,
+          "refreshes": 2,
           "stats": {
-            "views": 68
+            "views": 195
           }
         }
       ],
