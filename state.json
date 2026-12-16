@@ -294,9 +294,9 @@
           "layout": "card",
           "message_id": "1582363200903585822",
           "posted_at": "2026-12-15T11:46:04+00:00",
-          "refreshes": 3,
+          "refreshes": 4,
           "stats": {
-            "views": 269
+            "views": 394
           }
         },
         {
@@ -307,9 +307,9 @@
           "layout": "card",
           "message_id": "1582710487848587485",
           "posted_at": "2026-12-16T10:46:05+00:00",
-          "refreshes": 0,
+          "refreshes": 1,
           "stats": {
-            "views": 5
+            "views": 68
           }
         }
       ],
