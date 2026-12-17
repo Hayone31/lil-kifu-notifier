@@ -155,9 +155,11 @@
       ]
     },
     "fonok.ur": {
+      "counting_since": "2026-12-17T22:46:49+00:00",
       "seen": [
         "7714533169923443969"
-      ]
+      ],
+      "video_count": 1
     },
     "renaissance.guild": {
       "seen": [
@@ -339,9 +341,9 @@
           "layout": "card",
           "message_id": "1583208773705535568",
           "posted_at": "2026-12-17T19:46:03+00:00",
-          "refreshes": 1,
+          "refreshes": 2,
           "stats": {
-            "views": 46
+            "views": 187
           }
         }
       ],
