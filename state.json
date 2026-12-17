@@ -1,6 +1,19 @@
 {
   "keepalive": "2026-12-15T14:16:01+00:00",
-  "streams": {},
+  "streams": {
+    "801320797": {
+      "game": "AION 2",
+      "login": "beaglemommy",
+      "message_id": "1583168395610693803",
+      "misses": 0,
+      "missing_since": null,
+      "name": "BeagleMommy",
+      "profile": "https://static-cdn.jtvnw.net/jtv_user_pictures/19115ae1-9b11-4906-bf0c-3e196ca0d453-profile_image-300x300.png",
+      "started_at": "2026-12-17T17:03:43Z",
+      "stream_id": "319838330726",
+      "title": "!DROPS✨S2 Content Grind✨Sub to participate to !christmasraffle !sing !discord !socials !donation"
+    }
+  },
   "tiktok": {
     "arvyss00": {
       "seen": [
