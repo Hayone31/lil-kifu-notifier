@@ -3,6 +3,7 @@
   "streams": {},
   "tiktok": {
     "arvyss00": {
+      "counting_since": "2026-12-19T09:16:16+00:00",
       "posted": [
         {
           "files": {
@@ -51,7 +52,8 @@
         "7675087131571801377",
         "7673609096632732961",
         "7673265584687156512"
-      ]
+      ],
+      "video_count": 96
     },
     "astral_dew": {
       "seen": [
@@ -134,9 +136,7 @@
       ]
     },
     "delvankia": {
-      "counting_since": "2026-12-19T09:01:23+00:00",
-      "seen": [],
-      "video_count": 0
+      "seen": []
     },
     "dulceteaa": {
       "seen": [
