@@ -1,6 +1,19 @@
 {
   "keepalive": "2026-12-15T14:16:01+00:00",
-  "streams": {},
+  "streams": {
+    "801320797": {
+      "game": "Where Winds Meet",
+      "login": "beaglemommy",
+      "message_id": "1584614188834099332",
+      "misses": 0,
+      "missing_since": null,
+      "name": "BeagleMommy",
+      "profile": "https://static-cdn.jtvnw.net/jtv_user_pictures/19115ae1-9b11-4906-bf0c-3e196ca0d453-profile_image-300x300.png",
+      "started_at": "2026-12-21T16:46:12Z",
+      "stream_id": "319841128805",
+      "title": "!DROPS✨Sub to participate to !christmasraffle !sing !discord !socials !donation #wherewindsmeet #WWMCCPS14 #wwmccs14"
+    }
+  },
   "tiktok": {
     "arvyss00": {
       "seen": [
