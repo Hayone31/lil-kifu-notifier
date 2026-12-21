@@ -75,9 +75,9 @@
           "layout": "card",
           "message_id": "1584356416875929791",
           "posted_at": "2026-12-20T23:46:04+00:00",
-          "refreshes": 1,
+          "refreshes": 2,
           "stats": {
-            "views": 7
+            "views": 8
           }
         }
       ],
@@ -172,11 +172,9 @@
       ]
     },
     "fonok.ur": {
-      "counting_since": "2026-12-21T02:31:48+00:00",
       "seen": [
         "7714533169923443969"
-      ],
-      "video_count": 1
+      ]
     },
     "renaissance.guild": {
       "seen": [
