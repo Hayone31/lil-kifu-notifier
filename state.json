@@ -66,6 +66,7 @@
       ]
     },
     "delvan.kia": {
+      "counting_since": "2026-12-22T02:46:37+00:00",
       "posted": [
         {
           "files": {
@@ -161,10 +162,13 @@
         "7451256327806012680",
         "7440725553226861842",
         "7440724563295505671"
-      ]
+      ],
+      "video_count": 307
     },
     "delvankia": {
-      "seen": []
+      "counting_since": "2026-12-22T02:46:21+00:00",
+      "seen": [],
+      "video_count": 0
     },
     "dulceteaa": {
       "seen": [
