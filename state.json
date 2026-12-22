@@ -69,19 +69,6 @@
       "posted": [
         {
           "files": {
-            "cover.png": "1584356416632913980"
-          },
-          "id": "7721530845789572353",
-          "layout": "card",
-          "message_id": "1584356416875929791",
-          "posted_at": "2026-12-20T23:46:04+00:00",
-          "refreshes": 4,
-          "stats": {
-            "views": 69
-          }
-        },
-        {
-          "files": {
             "cover.jpg": "1584507407231623258"
           },
           "id": "7721689967285587201",
@@ -101,9 +88,9 @@
           "layout": "card",
           "message_id": "1584677300862189699",
           "posted_at": "2026-12-21T21:01:08+00:00",
-          "refreshes": 1,
+          "refreshes": 2,
           "stats": {
-            "views": 13
+            "views": 76
           }
         }
       ],
@@ -163,9 +150,7 @@
       ]
     },
     "delvankia": {
-      "counting_since": "2026-12-22T00:01:26+00:00",
-      "seen": [],
-      "video_count": 0
+      "seen": []
     },
     "dulceteaa": {
       "seen": [
@@ -202,11 +187,9 @@
       ]
     },
     "fonok.ur": {
-      "counting_since": "2026-12-22T00:01:49+00:00",
       "seen": [
         "7714533169923443969"
-      ],
-      "video_count": 1
+      ]
     },
     "renaissance.guild": {
       "seen": [
@@ -219,7 +202,6 @@
       ]
     },
     "thezunkist": {
-      "counting_since": "2026-12-21T23:46:10+00:00",
       "posted": [
         {
           "files": {
@@ -229,9 +211,9 @@
           "layout": "card",
           "message_id": "1584711108193816597",
           "posted_at": "2026-12-21T23:16:01+00:00",
-          "refreshes": 0,
+          "refreshes": 1,
           "stats": {
-            "views": 26
+            "views": 118
           }
         }
       ],
@@ -271,8 +253,7 @@
         "7685913091443346710",
         "7685697729804127510",
         "7685672425123630358"
-      ],
-      "video_count": 60
+      ]
     },
     "wanping05": {
       "seen": [
