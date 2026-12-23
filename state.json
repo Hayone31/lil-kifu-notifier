@@ -3,6 +3,7 @@
   "streams": {},
   "tiktok": {
     "arvyss00": {
+      "counting_since": "2026-12-23T09:16:11+00:00",
       "posted": [
         {
           "files": {
@@ -52,7 +53,8 @@
         "7675087131571801377",
         "7673609096632732961",
         "7673265584687156512"
-      ]
+      ],
+      "video_count": 97
     },
     "astral_dew": {
       "seen": [
@@ -139,7 +141,9 @@
       ]
     },
     "delvankia": {
-      "seen": []
+      "counting_since": "2026-12-23T09:16:20+00:00",
+      "seen": [],
+      "video_count": 0
     },
     "dulceteaa": {
       "posted": [
@@ -206,9 +210,11 @@
       ]
     },
     "fonok.ur": {
+      "counting_since": "2026-12-23T09:16:44+00:00",
       "seen": [
         "7714533169923443969"
-      ]
+      ],
+      "video_count": 1
     },
     "renaissance.guild": {
       "seen": [
@@ -357,6 +363,7 @@
       "video_count": 24
     },
     "wwm_eldravn": {
+      "counting_since": "2026-12-23T09:16:15+00:00",
       "posted": [
         {
           "files": {
@@ -433,7 +440,8 @@
         "7705868041153776929",
         "7705504164037627168",
         "7705436174533348641"
-      ]
+      ],
+      "video_count": 188
     },
     "yoruuy": {
       "seen": [
