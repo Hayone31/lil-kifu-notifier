@@ -1,19 +1,6 @@
 {
   "keepalive": "2026-12-15T14:16:01+00:00",
-  "streams": {
-    "500655550": {
-      "game": "Outlast",
-      "login": "itsishii",
-      "message_id": "1585778074782269531",
-      "misses": 1,
-      "missing_since": "2026-12-24T23:16:08+00:00",
-      "name": "itsIshii",
-      "profile": "https://static-cdn.jtvnw.net/jtv_user_pictures/24238ece-39b6-4106-bbca-5d5ba5c31b99-profile_image-300x300.png",
-      "started_at": "2026-12-24T21:52:26Z",
-      "stream_id": "319750523239",
-      "title": "Gam"
-    }
-  },
+  "streams": {},
   "tiktok": {
     "arvyss00": {
       "seen": [
