@@ -102,9 +102,9 @@
           "layout": "card",
           "message_id": "1585817263829942272",
           "posted_at": "2026-12-25T00:30:59+00:00",
-          "refreshes": 1,
+          "refreshes": 2,
           "stats": {
-            "views": 22
+            "views": 70
           }
         }
       ],
@@ -172,7 +172,6 @@
       "seen": []
     },
     "dulceteaa": {
-      "counting_since": "2026-12-25T03:31:06+00:00",
       "posted": [
         {
           "files": {
@@ -222,15 +221,12 @@
         "7685026178972978454",
         "7684999246063488278",
         "7684457032061046038"
-      ],
-      "video_count": 33
+      ]
     },
     "fonok.ur": {
-      "counting_since": "2026-12-25T03:31:38+00:00",
       "seen": [
         "7714533169923443969"
-      ],
-      "video_count": 1
+      ]
     },
     "renaissance.guild": {
       "seen": [
