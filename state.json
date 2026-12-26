@@ -89,9 +89,9 @@
           "layout": "card",
           "message_id": "1586447495746167045",
           "posted_at": "2026-12-26T18:15:17+00:00",
-          "refreshes": 0,
+          "refreshes": 1,
           "stats": {
-            "views": 2
+            "views": 16
           }
         }
       ],
@@ -157,9 +157,7 @@
       ]
     },
     "delvankia": {
-      "counting_since": "2026-12-26T19:00:39+00:00",
-      "seen": [],
-      "video_count": 0
+      "seen": []
     },
     "dulceteaa": {
       "seen": [
@@ -344,9 +342,9 @@
           "layout": "card",
           "message_id": "1586371914652450818",
           "posted_at": "2026-12-26T13:15:15+00:00",
-          "refreshes": 2,
+          "refreshes": 3,
           "stats": {
-            "views": 75
+            "views": 162
           }
         }
       ],
