@@ -128,9 +128,7 @@
       ]
     },
     "delvankia": {
-      "counting_since": "2026-12-26T05:01:19+00:00",
-      "seen": [],
-      "video_count": 0
+      "seen": []
     },
     "dulceteaa": {
       "seen": [
@@ -175,6 +173,7 @@
       ]
     },
     "renaissance.guild": {
+      "counting_since": "2026-12-26T05:15:59+00:00",
       "posted": [
         {
           "files": {
@@ -198,7 +197,8 @@
         "7702123634201988384",
         "7694413031467486496",
         "7686796925315697952"
-      ]
+      ],
+      "video_count": 7
     },
     "thezunkist": {
       "seen": [
