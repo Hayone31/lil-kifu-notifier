@@ -149,7 +149,9 @@
       "video_count": 313
     },
     "delvankia": {
-      "seen": []
+      "counting_since": "2026-12-30T07:16:00+00:00",
+      "seen": [],
+      "video_count": 0
     },
     "dulceteaa": {
       "counting_since": "2026-12-30T06:30:46+00:00",
@@ -191,12 +193,10 @@
       "video_count": 34
     },
     "fonok.ur": {
-      "counting_since": "2026-12-30T07:01:18+00:00",
       "seen": [
         "7724164029291236629",
         "7714533169923443969"
-      ],
-      "video_count": 2
+      ]
     },
     "renaissance.guild": {
       "seen": [
