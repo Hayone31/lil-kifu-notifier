@@ -151,7 +151,9 @@
       "video_count": 313
     },
     "delvankia": {
-      "seen": []
+      "counting_since": "2026-12-30T08:30:59+00:00",
+      "seen": [],
+      "video_count": 0
     },
     "dulceteaa": {
       "counting_since": "2026-12-30T08:15:49+00:00",
@@ -340,7 +342,6 @@
       ]
     },
     "wwm_eldravn": {
-      "counting_since": "2026-12-30T08:00:53+00:00",
       "posted": [
         {
           "files": {
@@ -430,8 +431,7 @@
         "7707997308603911456",
         "7707609973521485089",
         "7707384033327549728"
-      ],
-      "video_count": 196
+      ]
     },
     "yoruuy": {
       "counting_since": "2026-12-30T07:46:10+00:00",
