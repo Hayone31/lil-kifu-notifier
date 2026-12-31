@@ -1,18 +1,6 @@
 {
   "keepalive": "2026-12-15T14:16:01+00:00",
   "streams": {
-    "432474554": {
-      "game": "Chained Together",
-      "login": "dazzletorq",
-      "message_id": "1588299235663544483",
-      "misses": 1,
-      "missing_since": "2026-12-31T20:55:32+00:00",
-      "name": "DazzleTorQ",
-      "profile": "https://static-cdn.jtvnw.net/jtv_user_pictures/16e9c3eb-be1d-4a57-aba4-d3302d6b04b0-profile_image-300x300.png",
-      "started_at": "2026-12-31T20:31:03Z",
-      "stream_id": "316816599915",
-      "title": "chained together with ishi surpass and maridesu"
-    },
     "801320797": {
       "game": "Just Chatting",
       "login": "beaglemommy",
@@ -162,6 +150,7 @@
       "video_count": 0
     },
     "dulceteaa": {
+      "counting_since": "2026-12-31T21:00:45+00:00",
       "posted": [
         {
           "files": {
@@ -212,18 +201,16 @@
         "7685026178972978454",
         "7684999246063488278",
         "7684457032061046038"
-      ]
+      ],
+      "video_count": 36
     },
     "fonok.ur": {
-      "counting_since": "2026-12-31T20:55:03+00:00",
       "seen": [
         "7724164029291236629",
         "7714533169923443969"
-      ],
-      "video_count": 2
+      ]
     },
     "renaissance.guild": {
-      "counting_since": "2026-12-31T20:45:39+00:00",
       "seen": [
         "7723300857726471463",
         "7717688385619512615",
@@ -232,8 +219,7 @@
         "7702123634201988384",
         "7694413031467486496",
         "7686796925315697952"
-      ],
-      "video_count": 7
+      ]
     },
     "thezunkist": {
       "counting_since": "2026-12-31T20:54:16+00:00",
@@ -461,7 +447,6 @@
       "video_count": 198
     },
     "yoruuy": {
-      "counting_since": "2026-12-31T20:54:42+00:00",
       "seen": [
         "7724054965592804609",
         "7723389867354246418",
@@ -484,8 +469,7 @@
         "7687751727499463956",
         "7687210808627039508",
         "7714106163926715656"
-      ],
-      "video_count": 20
+      ]
     }
   },
   "webhooks": {
