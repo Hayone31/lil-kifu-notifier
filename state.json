@@ -1,18 +1,6 @@
 {
   "keepalive": "2026-12-15T14:16:01+00:00",
   "streams": {
-    "500655550": {
-      "game": "Where Winds Meet",
-      "login": "itsishii",
-      "message_id": "1588636822664384523",
-      "misses": 1,
-      "missing_since": "2027-01-01T19:20:32+00:00",
-      "name": "itsIshii",
-      "profile": "https://static-cdn.jtvnw.net/jtv_user_pictures/24238ece-39b6-4106-bbca-5d5ba5c31b99-profile_image-300x300.png",
-      "started_at": "2027-01-01T19:11:00Z",
-      "stream_id": "320034307942",
-      "title": "Gam"
-    },
     "801320797": {
       "game": "Where Winds Meet",
       "login": "beaglemommy",
