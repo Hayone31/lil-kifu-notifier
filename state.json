@@ -349,9 +349,9 @@
           "layout": "card",
           "message_id": "1588704871635353714",
           "posted_at": "2027-01-01T23:45:35+00:00",
-          "refreshes": 0,
+          "refreshes": 1,
           "stats": {
-            "views": 16
+            "views": 97
           }
         }
       ],
