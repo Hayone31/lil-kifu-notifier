@@ -3,21 +3,6 @@
   "streams": {},
   "tiktok": {
     "arvyss00": {
-      "posted": [
-        {
-          "files": {
-            "cover.png": "1588387757032734861"
-          },
-          "id": "7725663788300553505",
-          "layout": "card",
-          "message_id": "1588387757242319050",
-          "posted_at": "2027-01-01T02:45:31+00:00",
-          "refreshes": 4,
-          "stats": {
-            "views": 260
-          }
-        }
-      ],
       "seen": [
         "7725663788300553505",
         "7722285753492901159",
@@ -336,9 +321,9 @@
           "layout": "card",
           "message_id": "1588704871635353714",
           "posted_at": "2027-01-01T23:45:35+00:00",
-          "refreshes": 1,
+          "refreshes": 2,
           "stats": {
-            "views": 97
+            "views": 156
           }
         }
       ],
